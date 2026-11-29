@@ -240,6 +240,27 @@ function resolveLinuxProtonRuntime() {
   return { protonBin, compatDataPath, steamClientPath, gameInstallPath };
 }
 
+function syncLinuxSteamLoginUsers(steamClientPath, compatDataPath) {
+  if (!steamClientPath || !compatDataPath) return;
+  try {
+    const src = path.join(steamClientPath, 'config', 'loginusers.vdf');
+    if (!fs.existsSync(src)) return;
+    const dstDir = path.join(
+      compatDataPath,
+      'pfx',
+      'drive_c',
+      'Program Files (x86)',
+      'Steam',
+      'config',
+    );
+    fs.mkdirSync(dstDir, { recursive: true });
+    fs.copyFileSync(src, path.join(dstDir, 'loginusers.vdf'));
+    logElectron(`Synced Steam loginusers.vdf into Proton prefix: ${dstDir}`);
+  } catch (error) {
+    logElectron(`Skipped syncing loginusers.vdf into Proton prefix: ${error.message}`);
+  }
+}
+
 function seedLinuxLauncherSettings(compatDataPath, gameInstallPath) {
   if (!compatDataPath || !gameInstallPath) return;
   try {
@@ -310,6 +331,7 @@ function startApi(frontendOrigin) {
       DOTNET_SYSTEM_GLOBALIZATION_USENLS: '1',
       WINEDEBUG: process.env.WINEDEBUG || '-all',
     });
+    syncLinuxSteamLoginUsers(proton.steamClientPath, proton.compatDataPath);
     if (proton.gameInstallPath) {
       spawnEnv.STEAM_COMPAT_INSTALL_PATH = proton.gameInstallPath;
       seedLinuxLauncherSettings(proton.compatDataPath, proton.gameInstallPath);
