@@ -651,6 +651,14 @@ DWORD Bootstrap::RunImpl() {
                 : (heapError.empty() ? "UI heap synchronization requires the exact executable hash." : heapError));
         if (installed && !heapError.empty()) diagnostics.Log("warning", "ui_heap_guard_protection", heapError);
     }
+    {
+        std::string gunError;
+        const bool installed = validation.hashMatch &&
+            ui_heap_guard::InstallGunLayerGuard(moduleBase, *hooks, gunError);
+        diagnostics.Log(installed ? "info" : "error", "gun_layer_guard",
+            installed ? "Retail gun-layer update skips a frame instead of crashing when a character's held item is missing (AvS new-match crash 00674921)."
+                : (gunError.empty() ? "Gun layer guard requires the exact executable hash." : gunError));
+    }
 
     {
         std::string integrityError;
@@ -663,7 +671,8 @@ DWORD Bootstrap::RunImpl() {
                        : "MODELS_LEVEL.BIN and DLC fingerprints bypassed in memory (2 retail CALL sites).")
                 : (integrityError.empty()
                        ? "Prepared levels require the exact executable hash; retail will quit on load."
-                       : integrityError));
+                       : integrityError),
+            {{"currentGenScripts", std::string(level_integrity_guard::CurrentGenScriptsEnabled() ? "1" : "0")}});
     }
 
     {
@@ -1107,6 +1116,7 @@ DWORD Bootstrap::RunImpl() {
     RuntimeObservationSnapshot lastRuntime{};
     while (WaitForSingleObject(stopEvent, 250) == WAIT_TIMEOUT) {
         player_lifecycle::DrainDiagnostics(diagnostics);
+        if (ai_sync::Installed()) ai_sync::DrainLocomotionFlight(diagnostics);
         world_interactions::DrainObservationDiagnostics(diagnostics);
         world_actions::DrainDiagnosticFiles(diagnostics);
         semantic_reconciliation::DrainDiagnosticFiles();
@@ -1320,6 +1330,19 @@ DWORD Bootstrap::RunImpl() {
         const auto engineThread = gameThreadDispatcher->Snapshot();
         if (engineThread.ready &&
             engineThread.engineThreadId != lastLoggedEngineThreadId) {
+            if (lastLoggedEngineThreadId == 0 && validation.hashMatch && moduleBase != 0) {
+                auto* testLevelLog = &diagnostics;
+                const auto testLevelBase = moduleBase;
+                gameThreadDispatcher->Enqueue([testLevelLog, testLevelBase] {
+                    for (const auto& level : level_integrity_guard::RegisterTestLevels(testLevelBase)) {
+                        testLevelLog->Log(level.result >= 0 ? "info" : "error", "test_level_registered",
+                            level.result == 1 ? "Developer test level registered in the engine level registry."
+                            : level.result == 0 ? "Developer test level already registered (MAIN.PKG)."
+                                                : "Developer test level registration refused.",
+                            {{"level", level.name}, {"result", std::to_string(level.result)}});
+                    }
+                });
+            }
             lastLoggedEngineThreadId = engineThread.engineThreadId;
             diagnostics.Log(
                 "info",
@@ -1654,7 +1677,8 @@ DWORD Bootstrap::RunImpl() {
     }
     const bool retainAISyncHooks = ai_sync::Installed();
     // The ItemSync detour runs on the engine thread like the pause shims: keep it for the process lifetime.
-    const bool retainUiRuntime = ui_heap_guard::Installed() || multiplayer_pause::Installed() ||
+    const bool retainUiRuntime = ui_heap_guard::Installed() || ui_heap_guard::GunLayerGuardInstalled() ||
+        multiplayer_pause::Installed() ||
         item_sync::Installed() || throwable_sync::Installed() || voice_sync::Installed() || loading_context_guard::Installed();
     ai_sync::BeginLogicalShutdown();
     animation_sync::props::BeginLogicalShutdown();

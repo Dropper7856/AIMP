@@ -31,7 +31,7 @@ internal sealed partial class MultiplayerSessionCoordinator
     // Steam lobby (Friends Only / Public) when the relay supports it.
     private async Task StartSteamHostingAsync(LobbyHost host, LobbyHostOptions options, SteamLobbyVisibility visibility)
     {
-        if (await AnnounceSoloLobbyAsync(host).ConfigureAwait(false) || _steamRelay is null) return;
+        if (_steamRelay is null) return;
         try
         {
             await ActivateSteamForReadyMenuAsync().ConfigureAwait(false);
@@ -97,6 +97,8 @@ internal sealed partial class MultiplayerSessionCoordinator
         await _commandGate.WaitAsync(_lifetime.Token).ConfigureAwait(false);
         try
         {
+            if (SteamRelay.HasAddress(friendName))
+                throw new InvalidOperationException("The invite was blocked: the sender's Steam name contains a web or IP address.");
             _pendingSteamInvite = (friendName, ValidateSteamInvitation(address));
             if (!_steamFrontendReady || !_controller.Snapshot.IpcConnected)
             {

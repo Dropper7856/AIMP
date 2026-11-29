@@ -222,13 +222,27 @@ constexpr bool MovementDrainCycleAllowed(const std::uint32_t typeRva,const std::
         (typeRva == 0xEABEC0U && state == 0x3BU);
 }
 
+// Alien possession pre-drain. The map Alien enters its spawn Move within one
+// bind poll of creation, so the drain usually first sees locomotion-start55.
+// Refusing it made the one-shot frontstage Move cancel unreachable and let the
+// route carry the Alien into a vent passage75 (~45s without possession). Only
+// this frontstage start is added: passages75/76 and traversal entries remain
+// native-owned, and the quiet proof still requires empty scheduler/navigation.
+constexpr bool AlienPossessionDrainCycleAllowed(const std::uint32_t typeRva,const std::uint8_t state) noexcept {
+    return MovementDrainCycleAllowed(typeRva,state)||(typeRva==0xEABE00U&&state==0x37U);
+}
+
 // The pose motor uses the certified native 00657900 Move transition, without
 // acquiring a path/scheduler drain. Host constructors006577F0/00657980 can
 // legitimately leave it in locomotion-start37 or neutral3 after an action.
 // These extra entries do NOT relax the separate movement-drain proof above.
+// 0065BDD0/0065FC80 install the humanoid (Android, human) neutral cycle
+// (00402D50, RVA DBB428, "Idle"/"Aimed_Idle", state 1) where the Alien gets
+// EAD858. Without it a Client Android never left its spawn idle.
 constexpr bool HybridLocomotionCycleAllowed(const std::uint32_t typeRva,const std::uint8_t state) noexcept {
     return MovementDrainCycleAllowed(typeRva,state)||
-        (typeRva==0xEABE00U&&state==0x37U)||(typeRva==0xEABA40U&&state==3U);
+        (typeRva==0xEABE00U&&state==0x37U)||(typeRva==0xEABA40U&&state==3U)||
+        (typeRva==0xDBB428U&&state==0x01U);
 }
 constexpr bool HybridMayConsumeConstructor(const std::uint32_t contract,const std::uint32_t typeRva,
     const std::uint8_t state) noexcept {
