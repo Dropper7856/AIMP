@@ -6,7 +6,8 @@ namespace AIMP.Launcher;
 // On top of the Steam relay: hosted lobbies are advertised as Steam lobbies
 // (Friends Only / Public) for the in-game server browser, the in-game Friends
 // page lists Steam friends with Join and pending invites, and lobbies have an
-// "Invite Friends" page. Private lobbies are solo: one slot, no Steam at all.
+// "Invite Friends" page. Private lobbies are not listed (invite or direct IP only)
+// and the host may start one alone.
 internal sealed partial class MultiplayerSessionCoordinator
 {
     private const int MaxServerRows = 8;
@@ -16,7 +17,7 @@ internal sealed partial class MultiplayerSessionCoordinator
     // Null when the relay has no lobby support (tests use a transport-only fake).
     private ISteamLobbies? SteamLobbies => _steamRelay as ISteamLobbies;
 
-    // Private = solo: one slot, no Steam lobby, no relay, started without waiting.
+    // Solo: a Private lobby hosted with nobody else in it (no remote players to wait for).
     private bool IsSoloSessionLocked() => _host?.IsSolo == true;
 
     private bool IsSoloSession()
@@ -30,14 +31,6 @@ internal sealed partial class MultiplayerSessionCoordinator
 
     private static SteamLobbyVisibility ReadLobbyVisibility(ScaleformBridgeMessage message) =>
         SteamRelay.ParseVisibility(message.Get("visibility", "private"));
-
-    private async Task<bool> AnnounceSoloLobbyAsync(LobbyHost host)
-    {
-        if (!host.IsSolo) return false;
-        _diagnostics.Log("Steam", "Solo (Private) lobby: not advertised on Steam and not reachable through the relay.");
-        await SendStatusAsync("Solo lobby created - press Start Game when ready").ConfigureAwait(false);
-        return true;
-    }
 
     private Task<bool> StartRelayHostingAsync(LobbyHost host, LobbyHostOptions options, SteamLobbyVisibility visibility)
     {
@@ -65,7 +58,12 @@ internal sealed partial class MultiplayerSessionCoordinator
     }
 
     private static string DescribeVisibility(SteamLobbyVisibility visibility) =>
-        visibility == SteamLobbyVisibility.Public ? "listed publicly" : "listed for friends";
+        visibility switch
+        {
+            SteamLobbyVisibility.Public => "listed publicly",
+            SteamLobbyVisibility.Private => "not listed",
+            _ => "listed for friends"
+        };
 
     private void OnSteamHostSnapshot(object? sender, LobbySnapshotPayload snapshot)
     {
@@ -114,8 +112,21 @@ internal sealed partial class MultiplayerSessionCoordinator
         finally { _commandGate.Release(); }
     }
 
+    // Second line of defence at the menu boundary (the Steam helper process already
+    // filters): text with a web or IP address never reaches the in-game menu.
+    private static bool IsBlockedListing(SteamLobbyListing lobby) =>
+        SteamRelay.HasAddress(lobby.Name, lobby.Map, lobby.Mode);
+
+    private static string SafeName(string name, ulong steamId) =>
+        SteamRelay.HasAddress(name) ? SteamRelay.HiddenName(steamId) : name;
+
     private async Task ShowLobbyInviteAsync(SteamLobbyInvite invite)
     {
+        if (SteamRelay.HasAddress(invite.FromName))
+        {
+            _diagnostics.Log("Steam", $"Blocked invite from {invite.FromSteamId}: Steam name contains a web or IP address.");
+            return;
+        }
         await _bridge.SendAsync("INVITE_RECEIVED", new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["from"] = invite.FromSteamId.ToString(CultureInfo.InvariantCulture),
@@ -160,7 +171,7 @@ internal sealed partial class MultiplayerSessionCoordinator
         var filter = NormalizeFilter(requestedFilter);
         var lobbies = await TryFindSteamLobbiesAsync().ConfigureAwait(false);
         var shown = (lobbies ?? Array.Empty<SteamLobbyListing>())
-            .Where(lobby => MatchesFilter(lobby, filter)).Take(MaxServerRows).ToArray();
+            .Where(lobby => !IsBlockedListing(lobby) && MatchesFilter(lobby, filter)).Take(MaxServerRows).ToArray();
         await _bridge.SendAsync("SERVER_LIST", BuildServerListValues(shown)).ConfigureAwait(false);
         if (lobbies is null) return;
         _diagnostics.Log("Steam", $"Server browser: {lobbies.Count} AIMP lobb{(lobbies.Count == 1 ? "y" : "ies")} found, {shown.Length} shown (filter {filter}).");
@@ -249,10 +260,12 @@ internal sealed partial class MultiplayerSessionCoordinator
             ["icount"] = invites.Count.ToString(CultureInfo.InvariantCulture)
         };
         for (var index = 0; index < friends.Count; index++) AddFriendValues(values, $"f{index}_", friends[index]);
-        for (var index = 0; index < invites.Count; index++)
+        var shownInvites = invites.Where(invite => !SteamRelay.HasAddress(invite.FromName)).ToArray();
+        values["icount"] = shownInvites.Length.ToString(CultureInfo.InvariantCulture);
+        for (var index = 0; index < shownInvites.Length; index++)
         {
-            values[$"i{index}_from"] = invites[index].FromSteamId.ToString(CultureInfo.InvariantCulture);
-            values[$"i{index}_name"] = invites[index].FromName;
+            values[$"i{index}_from"] = shownInvites[index].FromSteamId.ToString(CultureInfo.InvariantCulture);
+            values[$"i{index}_name"] = shownInvites[index].FromName;
         }
         return values;
     }
@@ -260,7 +273,7 @@ internal sealed partial class MultiplayerSessionCoordinator
     private static void AddFriendValues(Dictionary<string, string> values, string prefix, SteamFriendEntry friend)
     {
         values[prefix + "id"] = friend.SteamId.ToString(CultureInfo.InvariantCulture);
-        values[prefix + "name"] = friend.Name;
+        values[prefix + "name"] = SafeName(friend.Name, friend.SteamId);
         values[prefix + "status"] = friend.Status;
         values[prefix + "aimp"] = friend.RunningAimp ? "1" : "0";
         values[prefix + "join"] = friend.CanJoin ? "1" : "0";
@@ -273,8 +286,6 @@ internal sealed partial class MultiplayerSessionCoordinator
         bool inLobby;
         lock (_stateGate) inLobby = _host is not null || _client is not null;
         if (!inLobby) throw new InvalidOperationException("Create or join a lobby first, then invite friends from the lobby.");
-        if (IsSoloSession())
-            throw new InvalidOperationException("A Private lobby is solo. Create a Friends Only or Public lobby to invite friends.");
         var name = await RequireSteam().InviteFriendAsync(id).ConfigureAwait(false);
         await SendStatusAsync($"Invite sent to {name}").ConfigureAwait(false);
     }
@@ -293,6 +304,8 @@ internal sealed partial class MultiplayerSessionCoordinator
         if (!TryParseSteamId(from, out var id)) throw new InvalidOperationException("Select an invite first.");
         var invite = RequireSteam().TakeInvite(id)
             ?? throw new InvalidOperationException("That invite has expired. Ask your friend to invite you again.");
+        if (SteamRelay.HasAddress(invite.FromName))
+            throw new InvalidOperationException("That invite was blocked: the sender's Steam name contains a web or IP address.");
         await JoinSteamLobbyAsync(invite.LobbyId, $"{invite.FromName}'s lobby").ConfigureAwait(false);
     }
 

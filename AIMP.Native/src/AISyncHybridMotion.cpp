@@ -8,6 +8,7 @@ namespace aimp::ai_sync::hybrid_motion {
 namespace {
 constexpr std::uint32_t kBoundary = NativeAction | Discontinuity;
 constexpr float kPositionLimit = 1000000.0F;
+constexpr float kMaxSpeed = 12.0F;
 constexpr float kPi = 3.14159265358979323846F;
 constexpr float kTau = 2.0F * kPi;
 
@@ -43,12 +44,29 @@ float Wrap(float yaw) noexcept {
     return yaw;
 }
 
+// Velocity of the straight path between two accepted samples, bounded like
+// Validate(). Equal ticks never reach here (Push rejects them).
+std::array<float, 3> SegmentVelocity(const Sample& left, const Sample& right) noexcept {
+    std::array<float, 3> velocity{};
+    if (right.tick <= left.tick) return velocity;
+    const float scale = 1000.0F / static_cast<float>(right.tick - left.tick);
+    for (std::size_t i = 0; i < 3; ++i) {
+        const float value = (right.position[i] - left.position[i]) * scale;
+        velocity[i] = std::isfinite(value) ? std::clamp(value, -kMaxSpeed, kMaxSpeed) : 0.0F;
+    }
+    return velocity;
+}
+
 Target Pose(const Sample& sample) noexcept {
     Target target{};
     target.position = sample.position;
+    // Retain ordinary linear velocity even before a second sample arrives.
+    // A zero-velocity first frame otherwise forces retail Move -> Idle -> Move.
+    if ((sample.flags & kBoundary) == 0U) target.velocity = sample.velocity;
     target.yaw = sample.yaw;
     target.tick = sample.tick;
     target.nativeAction = (sample.flags & NativeAction) != 0;
+    target.discontinuity = (sample.flags & Discontinuity) != 0;
     return target;
 }
 } // namespace
@@ -98,6 +116,7 @@ bool Timeline::SampleAt(std::uint64_t now, Target& out) const noexcept {
     const auto hostAge = hostNow >= latest.tick ? hostNow - latest.tick : 0;
     if (arrivalAge >= kStaleAfterMs || hostAge >= kStaleAfterMs) {
         out = Pose(latest);
+        out.velocity = {};
         out.stale = true;
         return true;
     }
@@ -110,7 +129,6 @@ bool Timeline::SampleAt(std::uint64_t now, Target& out) const noexcept {
     const auto& earliest = history_[first_];
     if (renderTick <= earliest.tick) {
         out = Pose(earliest);
-        if (renderTick == earliest.tick) out.velocity = earliest.velocity;
         return true;
     }
     for (std::size_t i = 1; i < count_; ++i) {
@@ -121,9 +139,12 @@ bool Timeline::SampleAt(std::uint64_t now, Target& out) const noexcept {
             static_cast<double>(right.tick - left.tick));
         Target target = Pose(left);
         target.tick = renderTick;
+        // The rendered path's own derivative. Host finite differences on a
+        // 16 ms tick reached 15 m/s for an 8 m/s sprint (diag 194257).
+        const auto segment = SegmentVelocity(left, right);
         for (std::size_t axis = 0; axis < 3; ++axis) {
             target.position[axis] = std::lerp(left.position[axis], right.position[axis], fraction);
-            target.velocity[axis] = std::lerp(left.velocity[axis], right.velocity[axis], fraction);
+            target.velocity[axis] = segment[axis];
         }
         target.yaw = Wrap(left.yaw + Wrap(right.yaw - left.yaw) * fraction);
         out = target;
@@ -134,15 +155,84 @@ bool Timeline::SampleAt(std::uint64_t now, Target& out) const noexcept {
     const auto advance = (std::min)(elapsed, kMaxExtrapolationMs);
     Target target = Pose(latest);
     target.tick = AddSaturated(latest.tick, advance);
+    const auto velocity = count_ >= 2
+        ? SegmentVelocity(history_[(first_ + count_ - 2) % kHistoryCapacity], latest)
+        : target.velocity;
     const float seconds = static_cast<float>(advance) / 1000.0F;
     for (std::size_t axis = 0; axis < 3; ++axis) {
-        const float projected = latest.position[axis] + latest.velocity[axis] * seconds;
+        const float projected = latest.position[axis] + velocity[axis] * seconds;
         target.position[axis] = std::clamp(projected, -kPositionLimit, kPositionLimit);
-        if (elapsed < kMaxExtrapolationMs && projected == target.position[axis]) {
-            target.velocity[axis] = latest.velocity[axis];
-        }
+        // Past the extrapolation bound the pose holds: do not keep demanding
+        // travel toward a target that no longer advances.
+        target.velocity[axis] = elapsed < kMaxExtrapolationMs &&
+            projected == target.position[axis] ? velocity[axis] : 0.0F;
     }
     out = target;
+    return true;
+}
+
+bool Timeline::Latest(std::uint64_t now, Target& out) const noexcept {
+    if (count_ == 0) return false;
+    const auto& latest = history_[(first_ + count_ - 1) % kHistoryCapacity];
+    out = Pose(latest);
+    if ((latest.flags & kBoundary) == 0U && count_ >= 2)
+        out.velocity = SegmentVelocity(history_[(first_ + count_ - 2) % kHistoryCapacity], latest);
+    const auto hostNow = offsetNegative_ ? AddSaturated(now, offsetMagnitude_) :
+        (now >= offsetMagnitude_ ? now - offsetMagnitude_ : 0);
+    const auto arrivalAge = now >= latestArrivalMs_ ? now - latestArrivalMs_ : 0;
+    const auto hostAge = hostNow >= latest.tick ? hostNow - latest.tick : 0;
+    if (arrivalAge >= kStaleAfterMs || hostAge >= kStaleAfterMs) {
+        out.velocity = {};
+        out.stale = true;
+    }
+    return true;
+}
+
+bool Timeline::TrailPoint(const std::array<float, 3>& from, const float lookahead, const float maxLead,
+    std::array<float, 3>& out) const noexcept {
+    if (count_ == 0 || !std::isfinite(lookahead) || !std::isfinite(maxLead)) return false;
+    const auto at = [this](const std::size_t i) -> const Sample& { return history_[(first_ + i) % kHistoryCapacity]; };
+    const std::size_t last = count_ - 1;
+    if ((at(last).flags & kBoundary) != 0U) return false;
+    std::size_t begin = last;
+    while (begin > 0 && (at(begin - 1).flags & kBoundary) == 0U) --begin;
+    // Closest trail point; height counts double so a body on the floor below
+    // a staircase maps to the stair entrance, not to the step above it.
+    std::size_t segment = last;
+    std::array<float, 3> point = at(last).position;
+    float best = std::numeric_limits<float>::infinity();
+    for (std::size_t i = begin; i < last; ++i) {
+        const auto& a = at(i).position; const auto& b = at(i + 1).position;
+        const float dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
+        const float length2 = dx * dx + dz * dz;
+        float t = length2 > 1e-6F ? ((from[0] - a[0]) * dx + (from[2] - a[2]) * dz) / length2 : 0.0F;
+        t = std::clamp(t, 0.0F, 1.0F);
+        const std::array<float, 3> p{a[0] + dx * t, a[1] + dy * t, a[2] + dz * t};
+        const float ex = from[0] - p[0], ey = (from[1] - p[1]) * 2.0F, ez = from[2] - p[2];
+        const float distance = ex * ex + ey * ey + ez * ez;
+        if (distance < best) { best = distance; segment = i; point = p; }
+    }
+    float remaining = (std::max)(0.0F, lookahead);
+    while (segment < last && remaining > 0.0F) {
+        const auto& b = at(segment + 1).position;
+        const float dx = b[0] - point[0], dy = b[1] - point[1], dz = b[2] - point[2];
+        const float length = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (length >= remaining && length > 1e-6F) {
+            const float k = remaining / length;
+            out = {point[0] + dx * k, point[1] + dy * k, point[2] + dz * k};
+            return true;
+        }
+        remaining -= length; point = b; ++segment;
+    }
+    if (remaining > 0.0F && maxLead > 0.0F && last > begin) {
+        const auto velocity = SegmentVelocity(at(last - 1), at(last));
+        const float speed = std::sqrt(velocity[0] * velocity[0] + velocity[2] * velocity[2]);
+        if (speed > 0.25F) {
+            const float lead = (std::min)(remaining, maxLead);
+            point[0] += velocity[0] / speed * lead; point[2] += velocity[2] / speed * lead;
+        }
+    }
+    out = point;
     return true;
 }
 

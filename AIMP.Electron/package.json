@@ -1,6 +1,6 @@
 {
   "name": "aimp-launcher-desktop",
-  "version": "2.0.0",
+  "version": "2.0.2",
   "description": "AI-MP desktop launcher",
   "author": "AI-MP",
   "private": true,
@@ -27,6 +27,7 @@
       "preload.js",
       "api-security.js",
       "startup-updater.js",
+      "log-rotation.js",
       "update.html",
       "package.json"
     ],

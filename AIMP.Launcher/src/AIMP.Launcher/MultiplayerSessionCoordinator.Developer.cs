@@ -16,14 +16,18 @@ internal sealed partial class MultiplayerSessionCoordinator
     {
         var level = ResolveLevel(message);
         var mode = ReadLobbyMode(message);
+        // Campaign is a Developer mode game mode (its levels are only prepared there).
         if (mode.Equals("campaign", StringComparison.OrdinalIgnoreCase))
         {
-            if (message.Get("campaignAction", "new") == "level" && !settings.DeveloperMode)
-                throw new InvalidOperationException("Enable Developer mode to launch an individual campaign level.");
+            if (!settings.DeveloperMode)
+                throw new InvalidOperationException(CampaignDisabledMessage);
             return;
         }
         if (!mode.Equals("survival", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Invalid game mode.");
+        // Alien vs Survivors is a Developer mode match type as well.
+        if (ReadLobbyAlienVsSurvivors(message) && !settings.DeveloperMode)
+            throw new InvalidOperationException(AlienVsSurvivorsDisabledMessage);
         if (settings.DeveloperMode)
             WorldManifestAutoResolver.ResolveLevelSource(settings.GameDirectory, level, includeCampaign: true);
     }
@@ -37,8 +41,20 @@ internal sealed partial class MultiplayerSessionCoordinator
         return mode.Length == 0 || mode is "undefined" or "null" ? "survival" : mode;
     }
 
+    internal const string CampaignDisabledMessage =
+        "Campaign is only available in Developer mode. Enable it, then restart the game to prepare the campaign levels.";
+
+    internal const string AlienVsSurvivorsDisabledMessage =
+        "Alien vs Survivors is only available in Developer mode.";
+
+    // Test levels play as Survival, but the frontend has no survivor-map entry
+    // for them: it loads them by engine path like an individual campaign level.
+    private static string FrontendStartMode(string level) =>
+        TestLevels.IsTestLevel(level) ? "campaign" : LevelGameMode(level);
+
     private static string LevelGameMode(string level) =>
-        level.StartsWith("Challenge", StringComparison.OrdinalIgnoreCase)
+        TestLevels.IsTestLevel(level)
+        || level.StartsWith("Challenge", StringComparison.OrdinalIgnoreCase)
         || level.StartsWith("BSPNOSTROMO_", StringComparison.OrdinalIgnoreCase)
         || level.StartsWith("Salvage", StringComparison.OrdinalIgnoreCase) ? "Survival" : "Campaign";
 

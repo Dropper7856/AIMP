@@ -46,7 +46,8 @@ public sealed class GamePreparationService
     {
         lock (_sync)
         {
-            var game = GameInstallation.Resolve(_settings.Load().GameDirectory);
+            var settings = _settings.Load();
+            var game = GameInstallation.Resolve(settings.GameDirectory);
             if (!_job.IsCompleted)
             {
                 if (!SameDirectory(game.GameDirectory, _status.GameDirectory))
@@ -65,7 +66,8 @@ public sealed class GamePreparationService
             _jobCancel?.Dispose();
             _jobCancel = CancellationTokenSource.CreateLinkedTokenSource(_shutdown);
             var token = _jobCancel.Token;
-            _job = Task.Run(() => Run(game.GameDirectory, id, token), CancellationToken.None);
+            var includeCampaign = settings.DeveloperMode;
+            _job = Task.Run(() => Run(game.GameDirectory, includeCampaign, id, token), CancellationToken.None);
             return _status;
         }
     }
@@ -183,9 +185,12 @@ public sealed class GamePreparationService
                     throw new InvalidOperationException("Prepare this installation in the Launcher before starting a multiplayer game.");
                 receipt = _receipt;
             }
-            var source = WorldManifestAutoResolver.ResolveLevelSource(game, level, settings.DeveloperMode || allowCampaign);
+            // Campaign levels are prepared only in Developer mode (see Run).
+            if (allowCampaign && !settings.DeveloperMode)
+                throw new InvalidOperationException(MultiplayerSessionCoordinator.CampaignDisabledMessage);
+            var source = WorldManifestAutoResolver.ResolveLevelSource(game, level, settings.DeveloperMode);
             var entry = receipt.Manifests.SingleOrDefault(m => SameDirectory(source, m.LevelDirectory));
-            if (entry == null && (settings.DeveloperMode || allowCampaign))
+            if (entry == null && settings.DeveloperMode)
                 return LoadDeveloperManifest(source, cancellationToken);
             if (entry == null)
                 throw new InvalidOperationException("This level has no prepared world manifest. Close the game and prepare this map individually in Debug > WorldManifest, then relaunch.");
@@ -226,16 +231,43 @@ public sealed class GamePreparationService
         return prepared;
     }
 
-    private void Run(string game, string jobId, CancellationToken token)
+    // Survival levels (DLC) are always prepared. Campaign levels are prepared only
+    // in Developer mode, the only mode that can host a campaign lobby.
+    private void Run(string game, bool includeCampaign, string jobId, CancellationToken token)
     {
         try
         {
             lock (GamePreparationSynchronization.Gate)
+            using (GameFilesLock.Acquire(token, () => Update("Checking", 0, 0, 0, string.Empty,
+                "Waiting for another AI-MP Launcher to finish preparing")))
             {
                 token.ThrowIfCancellationRequested();
-                AssertGameStopped();
-                var levels = WorldManifestLevelDiscovery.Discover(game, includeCampaign: true).Where(l => l.CanCompile).ToArray();
+                // Developer test levels are copied under PRODUCTION first, so the
+                // discovery below prepares them like any other level.
+                if (!IsAnyGameRunning() && TestLevels.RestoreOriginalPackage(game))
+                    _diagnostics.Log("Preparation", "MAIN.PKG restored from .aimp-backup (build 552 had edited it; retail AI.exe exits before the menu).");
+                if (includeCampaign && !IsAnyGameRunning())
+                {
+                    var installedTestLevels = TestLevels.Install(game, token);
+                    if (installedTestLevels.Count > 0)
+                        _diagnostics.Log("Preparation", $"Test levels installed: {string.Join(", ", installedTestLevels)}.");
+                }
+                var levels = WorldManifestLevelDiscovery.Discover(game, includeCampaign).Where(l => l.CanCompile).ToArray();
                 if (levels.Length == 0) throw new InvalidDataException("No playable levels were found.");
+                // Split-screen: another game already runs from this installation.
+                // Accept the prepared files as they are; never rewrite them under it.
+                if (IsAnyGameRunning())
+                {
+                    Update("Checking", 1, 0, levels.Length, string.Empty, "Checking multiplayer assets");
+                    var shared = TryReadReceipt(ReceiptPath(game));
+                    if (shared != null && RemoteCrouchAnimationInstaller.IsInstalled(game) && ReceiptProblem(game, shared, levels) is null)
+                    {
+                        _diagnostics.Log("Preparation", "Another Alien: Isolation is running; using the existing preparation without changes.");
+                        Complete(shared);
+                        return;
+                    }
+                    throw new InvalidOperationException("Close Alien: Isolation before preparing its files.");
+                }
                 // Global, not level-bound: verified (and re-applied after a game
                 // file repair) on every preparation, even with a valid receipt.
                 Update("Checking", 1, 0, levels.Length, string.Empty, "Checking multiplayer assets");
@@ -245,30 +277,32 @@ public sealed class GamePreparationService
                 token.ThrowIfCancellationRequested();
                 var receiptPath = ReceiptPath(game);
                 var existing = TryReadReceipt(receiptPath);
-                if (existing != null && existing.RecipeVersion == RecipeVersion
-                    && existing.CompilerVersion == WorldManifestConstants.CompilerVersion
-                    && SameDirectory(existing.GameDirectory, game)
-                    && existing.Manifests.Length == levels.Length
-                    && existing.Manifests.All(m => levels.Any(l => SameDirectory(l.LevelDirectory, m.LevelDirectory)))
-                    && StampsEqual(existing.Files, CaptureStamps(game, levels, existing.Manifests),
-                        Path.Combine(game, "DATA", "GLOBAL", "ANIMATION.PAK")))
+                if (existing != null)
                 {
-                    Complete(existing);
-                    return;
+                    var problem = ReceiptProblem(game, existing, levels);
+                    if (problem is null)
+                    {
+                        Complete(existing);
+                        return;
+                    }
+                    // A launcher update/reinstall wipes <install>\WorldManifestCache
+                    // while this receipt survives in %LOCALAPPDATA%. Rebuild; the
+                    // receipt below is overwritten in place (no stale files kept).
+                    // The reason may quote receipt paths: keep forged newlines out of the log.
+                    var reason = string.Concat(problem.Select(c => char.IsControl(c) ? '?' : c));
+                    _diagnostics.Log("Preparation", $"Previous preparation is stale ({reason}); rebuilding.");
                 }
                 var legacyManifests = WorldManifestCompiler.DeleteLegacyCache();
                 _diagnostics.Log("Preparation", $"World manifest cache: {WorldManifestCompiler.CacheDirectory.Value}" +
                     (legacyManifests > 0 ? $" ({legacyManifests} old manifests removed from AppData)." : "."));
                 Update("Character", 2, 0, levels.Length, string.Empty, "Preparing multiplayer characters");
                 var timer = Stopwatch.StartNew();
-                // Every discovered campaign level receives a manifest below.
-                // The previous default includeCampaign=false omitted E_RIPLEY
-                // and its DisplayModel dependencies from those same levels.
-                // The native Spawn130 receiver still acknowledged the request,
-                // but no remote Character was ever materialized.
+                // Characters and manifests cover the same levels: a level with a
+                // manifest but without E_RIPLEY and its DisplayModel dependencies
+                // acknowledges Spawn130 but never materializes a remote Character.
                 RipleyCharacterInstaller.Install(game, new InlineProgress<RipleyInstallProgress>(p =>
                     Update("Character", 2 + (int)(38L * p.CompletedLevels / Math.Max(1, p.TotalLevels)),
-                        p.CompletedLevels, p.TotalLevels, p.Level, p.Message)), token, includeCampaign: true);
+                        p.CompletedLevels, p.TotalLevels, p.Level, p.Message)), token, includeCampaign);
                 // The character step held every level's assets; return that memory
                 // before sizing the manifest workers on the free physical memory.
                 GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
@@ -311,6 +345,9 @@ public sealed class GamePreparationService
                         pakHash, binHash));
                 }
                 var array = manifests.ToArray();
+                // Would make every later launch treat this receipt as stale.
+                foreach (var outside in array.Where(m => !IsTrustedManifestPath(m.ManifestPath, WorldManifestCompiler.CacheDirectory.Value)))
+                    _diagnostics.Log("Preparation", $"Warning: compiled manifest '{outside.ManifestPath}' is outside the cache '{WorldManifestCompiler.CacheDirectory.Value}'.");
                 var receipt = new PreparationReceipt(RecipeVersion, WorldManifestConstants.CompilerVersion,
                     game, CaptureStamps(game, levels, array), array);
                 Directory.CreateDirectory(Path.GetDirectoryName(receiptPath)!);
@@ -329,6 +366,75 @@ public sealed class GamePreparationService
                 Message = "Game preparation could not finish", Error = error.Message,
                 CompletedAtUtc = DateTimeOffset.UtcNow
             };
+        }
+    }
+
+    // A receipt may cover more levels than requested: one prepared in Developer
+    // mode (with the campaign) stays valid for Survival only. Its stamps are
+    // checked over its own levels.
+    // Returns null when the receipt is valid, otherwise a short reason for the log.
+    // Never throws for missing files: a stale receipt only means "prepare again".
+    private static string? ReceiptProblem(string game, PreparationReceipt receipt,
+        IReadOnlyList<WorldManifestLevelSource> levels)
+    {
+        if (ReceiptHeaderProblem(game, receipt, levels) is { } header) return header;
+        // The receipt is user-writable JSON: only trust manifests inside the
+        // current cache. An old install's folder (or any other path) is stale.
+        var cache = WorldManifestCompiler.CacheDirectory.Value;
+        var untrusted = receipt.Manifests.FirstOrDefault(m => !IsTrustedManifestPath(m.ManifestPath, cache));
+        if (untrusted != null)
+            return $"manifest outside the current cache or missing: {untrusted.ManifestPath}";
+        var prepared = levels.Count == receipt.Manifests.Length ? levels
+            : WorldManifestLevelDiscovery.Discover(game, includeCampaign: true).Where(l => l.CanCompile)
+                .Where(l => receipt.Manifests.Any(m => SameDirectory(l.LevelDirectory, m.LevelDirectory))).ToArray();
+        return prepared.Count != receipt.Manifests.Length ? "prepared level set changed"
+            : ReceiptStampsProblem(game, receipt, prepared);
+    }
+
+    private static string? ReceiptHeaderProblem(string game, PreparationReceipt receipt,
+        IReadOnlyList<WorldManifestLevelSource> levels)
+    {
+        if (receipt.RecipeVersion != RecipeVersion || receipt.CompilerVersion != WorldManifestConstants.CompilerVersion)
+            return "recipe or compiler version changed";
+        if (!SameDirectory(receipt.GameDirectory, game))
+            return "different game directory";
+        return levels.All(l => receipt.Manifests.Any(m => SameDirectory(l.LevelDirectory, m.LevelDirectory)))
+            ? null : "levels not covered";
+    }
+
+    private static string? ReceiptStampsProblem(string game, PreparationReceipt receipt,
+        IReadOnlyList<WorldManifestLevelSource> prepared)
+    {
+        Dictionary<string, FileStamp> current;
+        try { current = CaptureStamps(game, prepared, receipt.Manifests); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return $"prepared file missing: {(e as FileNotFoundException)?.FileName ?? e.Message}";
+        }
+        return StampsEqual(receipt.Files, current, Path.Combine(game, "DATA", "GLOBAL", "ANIMATION.PAK"))
+            ? null : "game or prepared files changed";
+    }
+
+    // A trusted manifest is an existing regular *.aimpwm file directly inside the
+    // cache directory, and not itself a reparse point. The directory may be a
+    // junction (players move the cache to another drive); the compiler writes
+    // through it anyway, so rejecting it would only force a rebuild every launch.
+    internal static bool IsTrustedManifestPath(string manifestPath, string cacheDirectory)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(manifestPath) || !Path.IsPathFullyQualified(manifestPath)) return false;
+            var full = Path.GetFullPath(manifestPath);
+            var cache = Path.GetFullPath(cacheDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var file = new FileInfo(full);
+            return string.Equals(Path.GetDirectoryName(full), cache, StringComparison.OrdinalIgnoreCase)
+                && full.EndsWith(".aimpwm", StringComparison.OrdinalIgnoreCase)
+                && file.Exists && (file.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) == 0;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException
+            or NotSupportedException or System.Security.SecurityException)
+        {
+            return false;
         }
     }
 
@@ -405,12 +511,13 @@ public sealed class GamePreparationService
         a.TrimEnd('\\', '/'), b.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase);
     private static void AssertGameStopped()
     {
+        if (IsAnyGameRunning())
+            throw new InvalidOperationException("Close Alien: Isolation before preparing its files.");
+    }
+    internal static bool IsAnyGameRunning()
+    {
         var processes = Process.GetProcessesByName("AI");
-        try
-        {
-            if (processes.Any(p => !p.HasExited))
-                throw new InvalidOperationException("Close Alien: Isolation before preparing its files.");
-        }
+        try { return processes.Any(p => !p.HasExited); }
         finally { foreach (var process in processes) process.Dispose(); }
     }
     private static GamePreparationDto EmptyStatus(string directory) => new(string.Empty, directory,

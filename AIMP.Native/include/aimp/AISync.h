@@ -273,6 +273,9 @@ bool ApplyExecutionCarrier(const State&,std::uint64_t through,std::uint64_t arri
 bool QueueRemoteImpact(std::span<const std::byte> payload) noexcept;
 bool TryPopObservedImpact(ImpactEvent& impact) noexcept;
 void PumpOnEngineThread() noexcept;
+// Engine thread, after retail CharacterManager: reconcile only ordinary NPC
+// motion. Paired kills, passages, reactions, and player puppets are excluded.
+void ReconcileDirectPoseOnEngineThread() noexcept;
 // SpawnCharacter creates the NPC-backed visual representation of a remote
 // player. Reserve its runtime identity before native construction because the
 // Character manager can update it re-entrantly before CharacterCreate returns.
@@ -410,5 +413,7 @@ bool SnapshotAlienVents(std::uint32_t page,std::string& json,int goTo=-1,std::ui
 std::uintptr_t ResolveLivingParticipant(std::uint64_t peer, std::uint32_t nativeGeneration) noexcept;
 // Call only from IPC/bootstrap workers, never from an engine detour.
 void LogDiagnostics(Diagnostics& diagnostics);
+// 10 Hz locomotion flight records (aisync_locomotion); bootstrap worker only.
+void DrainLocomotionFlight(Diagnostics& diagnostics) noexcept;
 } // namespace ai_sync
 } // namespace aimp

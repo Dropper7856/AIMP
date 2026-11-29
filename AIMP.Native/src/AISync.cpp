@@ -1,6 +1,7 @@
 #include <intrin.h>
 #include "aimp/AISync.h"
 #include "aimp/AlienPvPLocalController.h"
+#include "aimp/UIHeapGuard.h"
 #include "aimp/AlienPvPSpatialPolicy.h"
 #include "aimp/AlienPvPResponsiveStop.h"
 #include "aimp/AlienPvPControlRuntime.h"
@@ -15,6 +16,8 @@
 #include <limits>
 #include "aimp/AISyncProfiling.h"
 #include "aimp/AISyncExecutionPolicy.h"
+#include "aimp/PlayerLifecycle.h"
+#include "aimp/PlayerSpectatePolicy.h"
 #include "aimp/AISyncNavigation.h"
 #include "aimp/AISyncExecutionRuntime.h"
 #include "aimp/AISyncNativeOwnership.h"
@@ -23,6 +26,7 @@
 #include "aimp/AISyncMarkerIdentity.h"
 #include "aimp/AISyncRouteExecution.h"
 #include "aimp/AISyncRecoveryMotion.h"
+#include "aimp/AISyncHybridMotion.h"
 #include "aimp/AISyncHostProducer.h"
 #include "aimp/AISyncInteraction.h"
 #include "aimp/AISyncInteractionRuntime.h"
@@ -44,6 +48,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
 #include <deque>
 #include <initializer_list>
 #include <mutex>
@@ -59,6 +64,24 @@ static_assert(std::is_trivially_copyable_v<ImpactEvent>);
 constexpr std::size_t kParticipants = 32U, kActors = 256U, kRing = 1024U;
 constexpr ULONGLONG kSendPeriod = 50ULL, kRefreshPeriod = 250ULL, kTimeout = 1500ULL;
 constexpr ULONGLONG kManagerDormancyPeriod = 500ULL;
+// Client AI locomotion through a local retail Move (see DriveNativeFollow).
+constexpr bool kNativeFollowLocomotion=true;
+// GetTickCount64 advances in ~16 ms steps: Host pose velocities from it read
+// 15 m/s for an 8 m/s sprint and Client interpolation moved in 16 ms stairs.
+// QPC-derived milliseconds on the GetTickCount64 epoch, so values still mix
+// with arrival ticks taken from GetTickCount64 (within one tick step).
+ULONGLONG PreciseTickMs() noexcept {
+    static const auto base=[]{
+        LARGE_INTEGER frequency{},counter{};
+        QueryPerformanceFrequency(&frequency);QueryPerformanceCounter(&counter);
+        return std::array<long long,3>{frequency.QuadPart,counter.QuadPart,
+            static_cast<long long>(GetTickCount64())};
+    }();
+    LARGE_INTEGER counter{};
+    if(base[0]<=0||!QueryPerformanceCounter(&counter))return GetTickCount64();
+    const auto delta=counter.QuadPart-base[1];
+    return static_cast<ULONGLONG>(base[2]+(delta/base[0])*1000LL+(delta%base[0])*1000LL/base[0]);
+}
 constexpr ULONGLONG kDeadTargetGracePeriod = 1500ULL;
 constexpr ULONGLONG kPostDeathArbitrationGracePeriod = 2000ULL;
 constexpr ULONGLONG kPostDeathRecentSenseHold = 2000ULL;
@@ -77,6 +100,9 @@ constexpr std::uint32_t kLifecycleFlags = LifecycleSpatialDiscontinuity | Lifecy
 constexpr float kLifecycleDiscontinuityDistance = 3.5F;
 constexpr float kLifecycleVerticalDiscontinuity = 2.5F;
 constexpr std::uintptr_t kPositionOffset = 0x70U, kYawOffset = 0x174U;
+// State.motionFlags (565): bit 3 = Host start-cycle steering heading valid,
+// bits 16-27 = that heading quantized over [0, 2*pi) in 4096 steps.
+constexpr std::uint32_t kMotionStartHeading = 8U, kMotionHeadingMask = 0x0FFF0000U;
 constexpr std::uintptr_t kInteractionManagerGlobalRva = 0x012F0C88U;
 constexpr std::uintptr_t kRoleTaskCleanupRva = 0x00361A90U;
 constexpr auto kCharacterRegistry = character_direct_step_runtime::NativeCharacterRegistry();
@@ -221,11 +247,48 @@ struct Actor {
     // capability execution. Never used for placement or acknowledged as applied.
     State received{};
     State recoveryPose{};
+    // The Host owns NPC spatial truth. This timeline never drives an NPC brain.
+    hybrid_motion::Timeline directPoseTimeline{};
+    std::uint32_t directPoseBirth{};
+    // Do not teleport at stream frequency: only recover prolonged multi-metre divergence.
+    ULONGLONG directPoseDivergenceSince{}, directPoseLastEmergencyCorrection{};
+    // Progress anchor: the body is blocked when retail root motion runs but
+    // the Character does not leave this point (514: 4-5 s frozen walks).
+    float directPoseAnchor[3]{};
+    ULONGLONG directPoseAnchorAt{}, directPoseLastStuckCorrection{}, directPoseAssistAt{};
     movement::ProgressClock recoveryProgress{};
     movement::ObservedTrail observedTrail{};
     ULONGLONG recoveryPoseAt{},recoveryLastTick{},recoveryLastHardSnap{};
     std::uint32_t recoveryHandoffLifecycleRevision{};
     bool recoveryFollowing{},recoveryNativeArmed{};
+    // Client native follow: a LOCAL retail Move (kind1) owned by this mod,
+    // whose goal tracks the Host pose. Retail navigation/locomotion executes it.
+    struct NativeFollow {
+        std::uintptr_t object{},control{};
+        ULONGLONG createdAt{},stillSince{},retryAt{},divergedSince{},idleYawSince{},brakeStuckSince{},strandedSince{};
+        float divergedAnchorX{},divergedAnchorZ{};
+        bool strandedMove{};
+        std::uint32_t failures{};
+        bool stopping{};
+        // Last goal deposited on THIS request (558): edits are rate limited.
+        float goal[3]{};
+        ULONGLONG lastEditAt{};
+        bool goalValid{};
+        // Survives request release/recreation (gait pacing, corrections, flight).
+        struct Keep {
+            bool boosted{};
+            ULONGLONG boostSince{},unboostSince{},farSince{},hardSince{},lastCorrection{};
+            ULONGLONG lastFlightAt{},speedAt{};
+            float speedX{},speedZ{},measuredSpeed{};
+            std::uint32_t actions{},edits{},editRefusals{},creates{},releases{},corrections{};
+            // 560: root motion pacing factor (smoothed) and the held Host gait.
+            float warp{1.0F};
+            ULONGLONG warpAt{},gaitHoldAt{};
+            std::uint32_t gaitHold{};
+            float headX{},headZ{};bool headValid{};
+            ULONGLONG startSeenAt{};
+        } keep{};
+    } follow{};
     // Latest Host state in causal stream order (never an older queued carrier).
     std::uint32_t streamRevision{}, streamBirth{}, streamCycleState{}, streamPairRevision{}, streamCycleType{};
     // Execution latency trace (diagnostics only).
@@ -507,9 +570,16 @@ struct PairTransaction final {
     std::uint32_t exitTraceMask{};
     ULONGLONG firstRefusal{}; // first pre-entry refusal of this Host interaction
     ULONGLONG hostLeftAt{}; // first pump seeing the Host source out of this pair
+    ULONGLONG firstWaiting{}; // first pre-entry Waiting admission of this Host interaction
 };
 std::array<PairTransaction,kActors> gPairTransactions{}; // Qualified engine thread only.
 constexpr ULONGLONG kPairRefusalRetryMs=1000U;
+// AvS 2026-11-25: a Client waited on a Host pair that never entered on the
+// Host (Submit Waiting, 50 s). The unentered transaction kept the Alien and
+// the local survivor reserved: the Host's real kill was never replayed and the
+// owner's PvP poses were refused (17 m replica drift). Bound that wait.
+constexpr ULONGLONG kPairWaitingAbandonMs=2500U;
+std::atomic<std::uint64_t> gPairsWaitingAbandoned{},gPairsSuperseded{};
 constexpr ULONGLONG kLocalVictimEndGraceMs=1500U;
 struct PairAdmissionFailure {
     std::uint64_t tick{},command{},serial{};
@@ -846,6 +916,11 @@ std::atomic<std::uint64_t> gActionCaptured{}, gActionTransitions{};
 std::atomic<std::uint64_t> gActionReferencesCaptured{},gActionReferencesUnbound{};
 std::atomic<std::uint64_t> gReservedByOutcome{},gReservedByPair{};
 std::atomic<std::uint64_t> gCycleCallsCaptured{},gCycleCallsRefused{},gCycleCallsPublished{},gCycleCallsReplayed{},gCycleCallsReplayFailed{};
+std::atomic<std::uint64_t> gDirectLocomotionConstructorsConsumed{};
+std::atomic<std::uint64_t> gDirectPoseStuckCorrections{},gDirectPoseEmergencyCorrections{},gDirectPoseAssistFrames{},gDirectPoseActionFollowFrames{};
+// AvS 2026-11-26: Client pair replay sources snapped onto the Host pose before
+// native entry (local-player victim), and the last such planar error (m).
+std::atomic<std::uint64_t> gPairSourceAligned{},gPairSourceAlignSkipped{};std::atomic<float> gPairSourceAlignError{-1.0F};
 std::atomic<std::uint32_t> gLastRefusedCycleCall{};
 std::atomic<std::uint64_t> gIntakeHeldByPair{},gIntakeHeldByHealth{},gIntakeHeldByParticipant{},gIntakeHeldByCombat{};
 std::atomic<std::uint64_t> gExecutionCaptured{}, gExecutionTransitions{}, gExecutionReplayed{}, gExecutionReplayRejected{};
@@ -854,6 +929,7 @@ std::atomic<std::uint64_t> gLifecycleCaptured{}, gLifecycleApplied{}, gLifecycle
 std::atomic<std::uint64_t> gInitialNativePosesPreserved{};
 std::atomic<std::uint64_t> gImpactCaptured{}, gImpactQueued{}, gImpactApplied{}, gImpactRejected{};
 std::atomic<std::uint64_t> gImpactShooterRemaps{}, gImpactShooterUnresolved{};
+std::atomic<std::uint64_t> gImpactStimulusForwarded{}, gImpactStimulusApplied{}, gImpactDamagelessDropped{};
 std::atomic<std::uint64_t> gWithdrawSamples{}, gWithdrawTransitions{}, gWithdrawApplied{};
 std::atomic<std::uint64_t> gBackstageCaptured{}, gBackstageTransitions{}, gBackstageApplied{}, gBackstageRejected{};
 std::atomic<std::uint64_t> gPlacementVerified{}, gPlacementRejected{}, gLifecycleRetries{};
@@ -898,6 +974,9 @@ std::atomic<std::uint64_t> gPairedVictimInitializeAborted{};
 std::atomic<std::uint64_t> gPairedVictimEventsRejected{}, gPairedVictimDuplicates{}, gPairedVictimBusy{};
 std::atomic<std::uint64_t> gPairedVictimNativeDispatches{}, gPairedVictimNativeStarted{};
 std::atomic<std::uint64_t> gPairedVictimAvailabilityOverrides{};
+// AvS round 5: OR of paired-victim availability outcomes since the last
+// alien_attack_progress line (bits documented there).
+std::atomic<std::uint32_t> gPairedVictimGateSeen{};
 std::atomic<std::uint64_t> gPairedPlayerPreparationRemaps{}, gPairedPlayerCategoryRemaps{};
 std::atomic<std::uint64_t> gPairedVictimLocalDispatches{}, gPairedVictimLocalStarted{};
 std::atomic<std::uint64_t> gPairedVictimConvergenceDetached{}, gPairedVictimSnapshotsDeferred{};
@@ -1053,7 +1132,8 @@ bool Valid(const State& s) noexcept {
     if (s.interactionParticipantIncarnation!=0U&&((s.stateFlags&InteractionValid)==0U||
         (s.interactionFlags&InteractionTargetIsParticipant)==0U||s.interactionTargetPeer==0U))return false;
     if (!ValidCycleCall(s.transition)) return false;
-    if((s.motionFlags&~7U)!=0U)return false;
+    if((s.motionFlags&~(7U|kMotionStartHeading|kMotionHeadingMask))!=0U)return false;
+    if((s.motionFlags&kMotionStartHeading)!=0U&&(s.motionFlags&1U)==0U)return false;
     for(const auto velocity:s.motionVelocity)if(!std::isfinite(velocity)||std::abs(velocity)>128.0F)return false;
     if((s.motionFlags&1U)!=0U) {
         if(!s.motionTick||(s.stateFlags&PoseValid)==0U)return false;
@@ -3026,10 +3106,14 @@ bool OrdinaryLocomotionCycle(const std::uint32_t type,const std::uint32_t state)
         // Its actual request and native animation retain heading authority.
         (type==0xEAC040U&&state==0x39U);
 }
-void CapturePose(Actor& actor, const ULONGLONG now) noexcept {
+void RecordHostFlight(Actor& actor,const float* position,float yaw,float speed) noexcept;
+void CapturePose(Actor& actor, ULONGLONG now) noexcept {
     // Physical observations bound the Client's native navigation goals. The
     // typed Host command still owns permission; no Character transform is set.
-    if (actor.hasLastPosition && now - actor.lastPoseSample < kSendPeriod) return;
+    now = PreciseTickMs();
+    // Publish gates on the coarse tick (>=50 ms); a precise 47 ms gap must not
+    // drop the sample and stretch that send period to 100 ms.
+    if (actor.hasLastPosition && now - actor.lastPoseSample < kSendPeriod - 16ULL) return;
     float position[3]{}, yaw{};
     if (!Read(actor.character + kPositionOffset, position[0]) ||
         !Read(actor.character + kPositionOffset + 4U, position[1]) ||
@@ -3095,16 +3179,33 @@ void CapturePose(Actor& actor, const ULONGLONG now) noexcept {
     if(!Read(actor.character+0x36CU,cycle)||!cycle||!Read(cycle,cycleType)||cycleType<gBase||
         !Read(cycle+0x1AU,cycleState)||!OrdinaryLocomotionCycle(static_cast<std::uint32_t>(cycleType-gBase),cycleState)||
         (actor.desired.executionFlags&ExecutionPaired)!=0U)actor.desired.motionFlags|=2U;
-    // Replicate the authored INPUT. Feeding the Host's already braked output
-    // (+198) back into the Client's input (+194) applies braking twice.
-    if(Read(actor.character+0x42A8U,movement)&&movement&&Read(movement+0x194U,gait)&&gait<=3U)
+    // Direct locomotion: replicate the gait the Host actually PLAYS (+198).
+    // The Client hook (0x5B874) overwrites +194 and +198 after retail's own
+    // selection, so nothing brakes twice. Sending the input (+194) made the
+    // 511 Client run gait 3 while the Host played 2 (diag 174301, t=4-6 s).
+    if(Read(actor.character+0x42A8U,movement)&&movement&&Read(movement+0x198U,gait)&&gait<=3U)
         actor.desired.moveType=gait;
+    // 565: while the Host stands in its start cycle (0x37, vtable EABE00),
+    // 00660DC0 keeps the steering heading it is about to leave along at
+    // cycle+50 (world yaw, the Character+174 convention; +58 = not yet
+    // initialised). Half of the Alien's starts are 150-180 degree turn starts,
+    // so the Client cannot guess the direction from the facing.
+    if(cycle&&cycleState==0x37U&&cycleType==gBase+0xEABE00U&&(actor.desired.motionFlags&1U)!=0U) {
+        float heading{};std::uint8_t pending{1U};
+        if(Read(cycle+0x58U,pending)&&!pending&&Read(cycle+0x50U,heading)&&std::isfinite(heading)&&std::abs(heading)<100.0F) {
+            constexpr float kTwoPi=6.2831853F;
+            heading=std::fmod(heading,kTwoPi);if(heading<0.0F)heading+=kTwoPi;
+            const auto quantized=static_cast<std::uint32_t>(std::lround(heading/kTwoPi*4095.0F))&0xFFFU;
+            actor.desired.motionFlags|=kMotionStartHeading|(quantized<<16U);
+        }
+    }
     const float speed=std::hypot(actor.desired.motionVelocity[0],actor.desired.motionVelocity[2]);
     actor.desired.velocityX=actor.desired.motionVelocity[0];actor.desired.velocityZ=actor.desired.motionVelocity[2];
     actor.desired.locomotionIntensity=speed>0.02F?1.0F:0.0F;
     if(speed>0.02F)actor.desired.stateFlags|=Moving;else actor.desired.stateFlags&=~Moving;
     ++actor.desired.locomotionRevision;if(!actor.desired.locomotionRevision)++actor.desired.locomotionRevision;
     gPoseCaptured.fetch_add(1U, std::memory_order_relaxed);
+    RecordHostFlight(actor,position,yaw,speed);
 }
 
 Actor* Find(const std::uintptr_t c) noexcept {
@@ -4372,14 +4473,43 @@ bool LocalVictimInitializationReady(const std::uintptr_t victim, const std::uint
         Read(nativeCycle + 0x68U, source) && Read(nativeCycle + 0xB0U, sourceCycle) &&
         VictimAdmissionMatches(victim, source, sourceCycle);
 }
+// Diagnostics only: why LocalVictimInitializationReady refused (0 = ready).
+std::uint32_t LocalVictimGateBits(const std::uintptr_t victim, const std::uintptr_t nativeCycle) noexcept {
+    PairIdentity binding{};
+    std::uintptr_t source{}, sourceCycle{}, graph{}, controller{};
+    std::uint8_t enabled{}, player{}, state{};
+    if (!LocalClientVictim(victim)) return 128U;
+    if (!PublishedPairParticipant(victim, binding) || binding.animated == 0U) return 256U;
+    if (!Read(binding.animated + 0x2CF4U, enabled) || enabled == 0U ||
+        !Read(binding.animated + 0x34BCU, graph) || graph == 0U) return 512U;
+    if (!Read(victim + 0x31CU, controller) || controller == 0U ||
+        !Read(controller + 0x48U, player) || player == 0U) return 1024U;
+    if (!Read(nativeCycle + 0x1AU, state) || state != 0x4FU) return 2048U;
+    if (!Read(nativeCycle + 0x68U, source) || !Read(nativeCycle + 0xB0U, sourceCycle) ||
+        !VictimAdmissionMatches(victim, source, sourceCycle)) return 4096U;
+    return 0U;
+}
 std::uint32_t __fastcall PairedVictimAvailabilityDetour(void* logical, void*, const std::uintptr_t nativeCycle) noexcept {
     const auto retail = reinterpret_cast<TargetEligibility>(gBase + 0x0038B330U)(logical);
-    if (retail == 0U) return retail;
+    if (retail == 0U) { gPairedVictimGateSeen.fetch_or(1U, std::memory_order_relaxed); return retail; }
     std::uintptr_t victim{};
     if (!Read(reinterpret_cast<std::uintptr_t>(logical), victim) ||
-        reinterpret_cast<std::uintptr_t>(logical) != victim + 0x280U ||
-        (!RemoteVictimPresentationReady(victim) && !LocalVictimInitializationReady(victim, nativeCycle)) ||
-        !RemoteVictimPairPresent(victim, nativeCycle)) return retail;
+        reinterpret_cast<std::uintptr_t>(logical) != victim + 0x280U) {
+        gPairedVictimGateSeen.fetch_or(2U, std::memory_order_relaxed); return retail;
+    }
+    const bool local = LocalClientVictim(victim);
+    const bool remoteReady = RemoteVictimPresentationReady(victim);
+    const bool localReady = !remoteReady && LocalVictimInitializationReady(victim, nativeCycle);
+    const bool present = (remoteReady || localReady) && RemoteVictimPairPresent(victim, nativeCycle);
+    {
+        std::uint32_t bits = local ? 64U : 0U;
+        if (!remoteReady && !local) bits |= 4U;
+        if (!remoteReady && !localReady && local) bits |= 8U | LocalVictimGateBits(victim, nativeCycle);
+        if ((remoteReady || localReady) && !present) bits |= 16U;
+        if (present) bits |= 32U;
+        gPairedVictimGateSeen.fetch_or(bits, std::memory_order_relaxed);
+    }
+    if (!present) return retail;
     // Only the victim initializer and the two paired destructors call here.
     // A loaded remote presentation actor may have proxy execution phase 1/2/3;
     // permit its native victim/death graph, never its autonomous brain.
@@ -4871,6 +5001,7 @@ void SamplePresentation(Actor& actor, const ULONGLONG now, const std::uint32_t p
     gPresentationProbeWrite.store(write + 1U, std::memory_order_release);
     gPresentationSamples.fetch_add(1U, std::memory_order_relaxed);
 }
+void ReleaseNativeFollow(Actor& actor,bool cancel=true) noexcept;
 bool Release(Actor& actor) noexcept;
 Actor* Admit(const std::uintptr_t c) noexcept {
     // CharacterCreate may run a manager update before its detour can publish
@@ -5149,6 +5280,10 @@ bool Release(Actor& actor) noexcept {
     actor.rejectedNavigationRevision = actor.rejectedNavigationRequestRevision = 0U;
     actor.lastNavigationAttempt = 0U;
     actor.poseCount = 0U; actor.poseRevision = 0U; actor.poseInterpolating = false;
+    actor.directPoseTimeline.Reset(); actor.directPoseBirth = 0U;
+    actor.directPoseDivergenceSince=actor.directPoseLastEmergencyCorrection=0U;
+    ReleaseNativeFollow(actor);
+    actor.recoveryFollowing = actor.recoveryNativeArmed = false;
     if (actor.character != 0U && Client()) {
         // Dropping replication must not manufacture Idle over an action that
         // owns native motion. The next scope needs a fresh Host sample.
@@ -5616,6 +5751,17 @@ void PumpPairTransactions() noexcept {
         if(!PairIdentityLive(pair.source)||!PairIdentityLive(pair.victim)) {
             InvalidatePairTransactions(!PairIdentityLive(pair.source)?pair.source.character:pair.victim.character);continue;
         }
+        if(!pair.receipt.pairEntered&&!pair.receipt.transitionEntered&&actor.received.interactionCommand!=0U&&
+            actor.received.interactionPairRevision!=0U&&actor.received.interactionCommand!=pair.key.command&&
+            actor.received.interactionPairRevision!=carrier.interactionPairRevision) {
+            // The Host already started another interaction for this actor
+            // while this one never entered here: it can never be replayed.
+            interactions::Receipt lease{};
+            if(!gPairRuntime.Find(carrier,lease)||lease.resourcesReleased) {
+                gPairsSuperseded.fetch_add(1U,std::memory_order_relaxed);
+                RecordPairRefusal(pair,carrier,0U,4U);AbandonPair(actor,pair);continue;
+            }
+        }
         const auto dependency=PairRequestsReadiness(pair);
         if(dependency!=action_correlation::Readiness::Ready) {
             gate(15U);
@@ -5640,6 +5786,29 @@ void PumpPairTransactions() noexcept {
             }};
             const execution::ActorLifetime lifetime{pair.source.character,pair.source.runtimeId,pair.source.generation,pair.source.creationSerial};
             if(execution::InspectInteractionBoundary(memory,lifetime)!=execution::OwnershipCheck::Ready){gate(16U);continue;}
+            // AvS 2026-11-26 (long sprint then kill): the Client Alien overran
+            // the Host's stop by ~4 m, idled 1.5 m off the Host pose (paired
+            // receipts fence every pose correction), and its replay entered
+            // 78 there: the local player was never grabbed (no 16->79), the
+            // source left at once and the survivor never died. Native pair
+            // entry here assumes the Host's placement; put the source on the
+            // newest Host pose first. Local-player victims only, same floor,
+            // bounded (a larger error is a lost route, not overrun).
+            if(pair.victim.peer==gCurrent.localPeer&&pair.victim.peer!=0U) {
+                hybrid_motion::Target latest{};float local[3]{};
+                if(actor.directPoseTimeline.Latest(PreciseTickMs(),latest)&&!latest.stale&&
+                    Read(actor.character+kPositionOffset,local[0])&&Read(actor.character+kPositionOffset+4U,local[1])&&
+                    Read(actor.character+kPositionOffset+8U,local[2])) {
+                    const float planar=std::hypot(latest.position[0]-local[0],latest.position[2]-local[2]);
+                    if(std::isfinite(planar)&&planar>0.35F) {
+                        gPairSourceAlignError.store(planar,std::memory_order_relaxed);
+                        if(planar<8.0F&&std::abs(latest.position[1]-local[1])<1.5F&&
+                            character_direct_step_runtime::ApplyAIRecoveryTransform(actor.character,latest.position.data(),latest.yaw))
+                            gPairSourceAligned.fetch_add(1U,std::memory_order_relaxed);
+                        else gPairSourceAlignSkipped.fetch_add(1U,std::memory_order_relaxed);
+                    }
+                }
+            }
             // Preserve the Host's semantic flag. NativePairAdapter resolves
             // the source definition through AnimatedCharacter and the bone
             // against THIS victim; there is no second local decision here.
@@ -5675,6 +5844,24 @@ void PumpPairTransactions() noexcept {
             }
             RecordPairRefusal(pair,carrier,result,2U);AbandonPair(actor,pair);continue;
         }
+        if(admitted==interactions::Result::Waiting&&!pair.receipt.pairEntered&&!pair.receipt.transitionEntered) {
+            // Never let one unentered Host pair hold the actors forever. Only
+            // drop it while no native lease exists for it (nothing to retire)
+            // and either the Host already moved on to another interaction or
+            // the bounded wait expired.
+            const auto now=GetTickCount64();
+            if(!pair.firstWaiting)pair.firstWaiting=now;
+            interactions::Receipt lease{};
+            const bool owned=gPairRuntime.Find(carrier,lease)&&!lease.resourcesReleased;
+            const bool superseded=actor.received.interactionCommand!=0U&&actor.received.interactionPairRevision!=0U&&
+                actor.received.interactionCommand!=pair.key.command&&
+                actor.received.interactionPairRevision!=carrier.interactionPairRevision;
+            if(!owned&&(superseded||now-pair.firstWaiting>=kPairWaitingAbandonMs)) {
+                (superseded?gPairsSuperseded:gPairsWaitingAbandoned).fetch_add(1U,std::memory_order_relaxed);
+                RecordPairRefusal(pair,carrier,static_cast<std::uint32_t>(admitted),superseded?4U:5U);
+                AbandonPair(actor,pair);continue;
+            }
+        } else pair.firstWaiting=0U;
         if(pair.receipt.pairEntered) {
             const auto inspected=gPairRuntime.Inspect(pair.key,pair.receipt);
             if(inspected!=interactions::Result::Unknown&&inspected!=interactions::Result::Rejected)
@@ -6468,6 +6655,24 @@ bool DispatchNativeIntent(const std::uintptr_t cycle,const NativeIntentEntry ent
 transactions::NativeOutcome InvokeNativeIntent(const transactions::Record& record,const execution::LocalActorBinding& binding) noexcept {
     using transactions::NativeOutcome;
     if(CheckNativeIntent(record,binding)!=execution::Readiness::Ready)return NativeOutcome::Unknown;
+    // Host locomotion start/stop constructors (55/03/59) are pure presentation
+    // of its own Move. With the direct pose motor already holding an ordinary
+    // locomotion cycle, replaying them destroyed that cycle: 511 rebuilt the
+    // native graph on every Host start/stop (move_activate from 55/59). They
+    // still run when they are the Host's real exit from a reaction/script.
+    if(LocomotionExitIntent(record)) {
+        if(auto* actor=Find(binding.character);actor&&(actor->recoveryNativeArmed||kNativeFollowLocomotion)) {
+            std::uintptr_t cycle{},table{};std::uint8_t state{};
+            if(Read(binding.character+0x36CU,cycle)&&cycle&&Read(cycle,table)&&table>=gBase&&
+                Read(cycle+0x1AU,state)&&
+                HybridMayConsumeConstructor(record.intent.words[0],static_cast<std::uint32_t>(table-gBase),state)) {
+                actor->reactionCycle=0U;
+                gDirectLocomotionConstructorsConsumed.fetch_add(1U,std::memory_order_relaxed);
+                return NativeOutcome::Admitted;
+            }
+        }
+        static_cast<void>(character_direct_step_runtime::ReleaseAIIntentOwnership(binding.character));
+    }
     // Constructors destroy the previous cycle before initializing the new one.
     // A readiness probe releases its temporary Ref before that destruction;
     // keep the retail movement resource alive across callbacks and readback.
@@ -6698,6 +6903,8 @@ execution::OwnershipCheck DrainTransactionActor(void*, const execution::Ownershi
     ++gHandoffAttempts;
     Actor* actor{}; if (!TransactionActorMatches(token,actor)) return execution::OwnershipCheck::Unknown;
     if (actor->transactionDrainStarted && actor->transactionDrainSerial != token.serial) return execution::OwnershipCheck::Unknown;
+    // A Host action needs an empty scheduler: retire the local follow Move.
+    ReleaseNativeFollow(*actor);
     if (!actor->transactionDrainStarted) {
         const auto prepared = PrepareTransactionActor(nullptr,token.scope,token.owner,token.actor);
         if (prepared != execution::OwnershipCheck::Ready) return prepared;
@@ -7851,8 +8058,53 @@ bool ApplyNativeImpactDamageSafe(const std::uintptr_t target, const std::uint32_
     }
 }
 
+// Exact replay of the zero-damage branch of the retail receiver 007CDCF0
+// (007CDE26-007CDEF4) for a Client-owned hit: zone table entry from
+// [[016F182C]+20C][descriptor]+4C+zone*30; if entry+2E bit0, notify the
+// victim brain (007C4EC0(this=victimBrain, shooterBrain, descriptor)); then,
+// when the victim brain is the Alien kind (brain+64 -> +4 == 1) and entry+18
+// exceeds [0148FD04], add pellets*entry+18 to the repel meter
+// [brain+4238]+6C unless +79 is set (retail then adds 0).
+bool ApplyNativeImpactStimulusSafe(const std::uintptr_t target, const std::uintptr_t source,
+    const std::uint32_t descriptor, const std::uint32_t zone, const std::uint32_t pellets) noexcept {
+    using Getter = std::uintptr_t(__thiscall*)(void*);
+    using Notify = void(__thiscall*)(void*, std::uintptr_t, std::uint32_t);
+    if (target == 0U || source == 0U || gBase == 0U || pellets == 0U || pellets > 16U) return false;
+    __try {
+        const auto brainOf = [](const std::uintptr_t object) noexcept {
+            const auto vtable = *reinterpret_cast<std::uintptr_t*>(object);
+            return reinterpret_cast<Getter>(*reinterpret_cast<std::uintptr_t*>(vtable + 0x1CU))(
+                reinterpret_cast<void*>(object));
+        };
+        const auto zones = *reinterpret_cast<std::uintptr_t*>(
+            *reinterpret_cast<std::uintptr_t*>(gBase + 0x012F182CU) + 0x20CU);
+        const auto definition = zones ? *reinterpret_cast<std::uintptr_t*>(zones + (descriptor & 0xFFFFU) * 4U) : 0U;
+        if (definition == 0U) return false;
+        const auto entry = definition + 0x4CU + zone * 0x30U;
+        const auto victimBrain = brainOf(target);
+        if (victimBrain == 0U) return false;
+        if ((*reinterpret_cast<std::uint8_t*>(entry + 0x2EU) & 1U) != 0U) {
+            const auto shooterBrain = brainOf(source);
+            reinterpret_cast<Notify>(gBase + 0x003C4EC0U)(
+                reinterpret_cast<void*>(victimBrain), shooterBrain, descriptor & 0xFFFFU);
+        }
+        const auto kind = *reinterpret_cast<std::uintptr_t*>(victimBrain + 0x64U);
+        const float weight = *reinterpret_cast<float*>(entry + 0x18U);
+        if (kind != 0U && *reinterpret_cast<std::int32_t*>(kind + 4U) == 1 &&
+            weight > *reinterpret_cast<float*>(gBase + 0x0108FD04U)) {
+            const auto repel = *reinterpret_cast<std::uintptr_t*>(victimBrain + 0x4238U);
+            if (repel != 0U && *reinterpret_cast<std::uint8_t*>(repel + 0x79U) == 0U)
+                *reinterpret_cast<float*>(repel + 0x6CU) += static_cast<float>(pellets) * weight;
+        }
+        gImpactStimulusApplied.fetch_add(1U, std::memory_order_relaxed);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 bool PublishClientImpact(const std::uintptr_t victim, int* hit,
-    const std::uint32_t channel) noexcept {
+    std::uint32_t channel) noexcept {
     if (gRole.load(std::memory_order_acquire) != Role::Client || !EngineThread() || !Stable() || victim == 0U ||
         hit == nullptr || gCurrent.localPeer == 0U || (channel != 1U && channel != 2U)) return false;
     if (ResolveImpactSource(hit) != LocalPlayer()) return false;
@@ -7865,7 +8117,25 @@ bool PublishClientImpact(const std::uintptr_t victim, int* hit,
         if (!Read(reinterpret_cast<std::uintptr_t>(hit) + 0x38U, secondary)) return false;
         damage = static_cast<std::int32_t>(secondary);
     }
-    if (damage <= 0 || damage > 0xFFFF) return false;
+    // Zero-HP hits (flame, revolver on the Alien) only run the retail stimulus
+    // branch of 007CDCF0: target notification + flame-repel meter. 517 dropped
+    // them here, so a Client could never repel the Host Alien. Forward them as
+    // channel 3 with the zone (hit+1A) and pellet count (hit+24).
+    std::uint32_t packedStimulus{};
+    if (damage == 0 && channel == 1U) {
+        std::int8_t zone{}; std::int32_t pellets{};
+        if (!Read(reinterpret_cast<std::uintptr_t>(hit) + 0x1AU, zone) || zone < 0 ||
+            !Read(reinterpret_cast<std::uintptr_t>(hit) + 0x24U, pellets) || pellets <= 0 || pellets > 16) {
+            gImpactDamagelessDropped.fetch_add(1U, std::memory_order_relaxed);
+            return false;
+        }
+        packedStimulus = static_cast<std::uint32_t>(static_cast<std::uint8_t>(zone)) |
+            (static_cast<std::uint32_t>(pellets) << 8U);
+        channel = 3U;
+    } else if (damage <= 0 || damage > 0xFFFF) {
+        gImpactDamagelessDropped.fetch_add(1U, std::memory_order_relaxed);
+        return false;
+    }
 
     std::uint32_t entityA{}, entityB{}, type{}, runtimeId{}, descriptor{};
     if (!CharacterIdentity(victim, entityA, entityB, type) || !AICharacterClass(type) ||
@@ -7887,8 +8157,10 @@ bool PublishClientImpact(const std::uintptr_t victim, int* hit,
     event.targetA = entityA; event.targetB = entityB; event.targetClass = type;
     event.targetBirth = actor->remoteBirth;
     event.damage = static_cast<std::uint32_t>(damage);
-    event.descriptor = descriptor;
+    event.descriptor = channel == 3U ? (descriptor & 0xFFFFU) : descriptor;
     event.channel = channel;
+    event.reserved = packedStimulus;
+    if (channel == 3U) gImpactStimulusForwarded.fetch_add(1U, std::memory_order_relaxed);
 
     std::lock_guard lock(gImpactMailboxMutex);
     const auto pending = gOutgoingImpactWrite - gOutgoingImpactRead;
@@ -7940,10 +8212,10 @@ bool HostReplicaImpactAlreadyOwned(void* receiver, int* hit,
     } else {
         return false;
     }
-    // Zero-damage impacts have a separate retail stimulus path (including
-    // fear/stagger). Keep that Host path until those stimuli have an exact
-    // portable request; a zero HP delta does not make an impact redundant.
-    return damage > 0;
+    // 518: the owning Client now forwards primary zero-damage hits as the
+    // exact stimulus (channel 3). The Replica's own retail copy would apply
+    // that stimulus a second time; secondary zero-damage stays Host-local.
+    return damage > 0 || channel == 1U;
 }
 void __fastcall CharacterImpactDetour(void* receiver, void*, int* hit) noexcept {
     const auto original = reinterpret_cast<CharacterImpact>(
@@ -8091,6 +8363,85 @@ bool MatchRetailBytes(const std::uintptr_t rva, std::initializer_list<std::uint8
     if (expected.size() > actual.size() || !crash_guard::TryCopy(actual.data(),
             reinterpret_cast<const void*>(gBase + rva), expected.size())) return false;
     return std::memcmp(actual.data(), expected.begin(), expected.size()) == 0;
+}
+// ---- Root motion pacing (560) ---------------------------------------------
+// 007C67B0 (thiscall, frame dt) applies the animation's root displacement:
+// local delta Character+730 (x) / +738 (z), rotated by yaw, added to the
+// body, then clamped onto the navmesh by 0044B420. Gait is the only native
+// speed control, and the Host already runs at its top gait, so a Client that
+// started 200-300 ms late never closes the gap (559 test: 1.5-3 m steady lag).
+// The Client follow driver therefore scales ONLY the planar root displacement
+// of its own followed AI by a bounded factor for that one call. Animation,
+// cycles, steering, the route and the navmesh clamp stay entirely retail; the
+// Host is never touched. A factor expires by itself after kRootWarpLeaseMs and
+// is ignored outside ordinary locomotion cycles (start/move/turn/stop).
+constexpr float kRootWarpMin=0.80F,kRootWarpMax=1.30F;
+constexpr ULONGLONG kRootWarpLeaseMs=200U;
+struct RootWarpSlot {
+    std::atomic<std::uintptr_t> character{};
+    std::atomic<std::uint32_t> factorBits{};
+    std::atomic<ULONGLONG> until{};
+};
+std::array<RootWarpSlot,16> gRootWarp{};
+std::atomic<std::uint32_t> gRootWarpLive{};
+std::atomic<std::uint64_t> gRootWarpFrames{},gRootWarpFaster{},gRootWarpSlower{},gRootWarpSlotsFull{};
+void* gRootMotionTrampoline{};
+std::atomic<void*> gRootMotionOriginal{};
+bool gRootWarpHookInstalled{};
+std::string gRootWarpHookError;
+void SetRootWarp(const std::uintptr_t character,const float factor,const ULONGLONG now) noexcept {
+    if(!character)return;
+    const bool neutral=!std::isfinite(factor)||std::abs(factor-1.0F)<0.01F;
+    RootWarpSlot* free{};
+    for(auto& slot:gRootWarp) {
+        const auto owner=slot.character.load(std::memory_order_acquire);
+        if(owner==character) {
+            if(neutral){slot.until.store(0U,std::memory_order_release);return;}
+            slot.factorBits.store(std::bit_cast<std::uint32_t>(std::clamp(factor,kRootWarpMin,kRootWarpMax)),std::memory_order_release);
+            slot.until.store(now+kRootWarpLeaseMs,std::memory_order_release);
+            return;
+        }
+        if(!free&&(owner==0U||slot.until.load(std::memory_order_acquire)<now))free=&slot;
+    }
+    if(neutral)return;
+    if(!free){gRootWarpSlotsFull.fetch_add(1U,std::memory_order_relaxed);return;}
+    free->until.store(0U,std::memory_order_release);
+    free->character.store(character,std::memory_order_release);
+    free->factorBits.store(std::bit_cast<std::uint32_t>(std::clamp(factor,kRootWarpMin,kRootWarpMax)),std::memory_order_release);
+    free->until.store(now+kRootWarpLeaseMs,std::memory_order_release);
+    gRootWarpLive.store(1U,std::memory_order_release);
+}
+float RootWarpFor(const std::uintptr_t character) noexcept {
+    if(!gRootWarpLive.load(std::memory_order_acquire))return 1.0F;
+    const auto now=GetTickCount64();
+    for(const auto& slot:gRootWarp) {
+        if(slot.character.load(std::memory_order_acquire)!=character)continue;
+        if(slot.until.load(std::memory_order_acquire)<now)return 1.0F;
+        const float factor=std::bit_cast<float>(slot.factorBits.load(std::memory_order_acquire));
+        return std::isfinite(factor)?std::clamp(factor,kRootWarpMin,kRootWarpMax):1.0F;
+    }
+    return 1.0F;
+}
+void __fastcall RootMotionDetour(void* object,void*,float dt) noexcept {
+    const auto original=reinterpret_cast<void(__thiscall*)(void*,float)>(
+        gRootMotionOriginal.load(std::memory_order_acquire));
+    if(original==nullptr)return;
+    const auto character=reinterpret_cast<std::uintptr_t>(object);
+    const float factor=RootWarpFor(character);
+    if(factor==1.0F){original(object,dt);return;}
+    std::uintptr_t cycle{};std::uint8_t state{};
+    const bool ordinary=Read(character+0x36CU,cycle)&&cycle&&Read(cycle+0x1AU,state)&&
+        (state==0x37U||state==0x38U||state==0x39U||state==0x3BU);
+    float x{},z{};
+    if(!ordinary||!Read(character+0x730U,x)||!Read(character+0x738U,z)||!std::isfinite(x)||!std::isfinite(z)){
+        original(object,dt);return;
+    }
+    auto* delta=reinterpret_cast<float*>(character+0x730U);
+    delta[0]=x*factor;delta[2]=z*factor;
+    original(object,dt);
+    delta[0]=x;delta[2]=z;
+    gRootWarpFrames.fetch_add(1U,std::memory_order_relaxed);
+    (factor>1.0F?gRootWarpFaster:gRootWarpSlower).fetch_add(1U,std::memory_order_relaxed);
 }
 __declspec(naked) void BackstageEligibilityShim() noexcept {
     __asm {
@@ -9675,6 +10026,14 @@ bool Install(const std::uintptr_t base, HookManager& hooks, LevelGenerationTrack
         if (!rollback.empty()) error += "; rollback: " + rollback;
         return false;
     }
+    {
+        // Optional (560): without it native follow keeps gait-only pacing.
+        std::string warpError;
+        gRootWarpHookInstalled=Hook(hooks,"aisync_root_motion_pacing",0x003C67B0U,
+            reinterpret_cast<void*>(&RootMotionDetour),{0x55,0x8B,0xEC,0x83,0xE4,0xF0},
+            &gRootMotionTrampoline,&gRootMotionOriginal,warpError);
+        gRootWarpHookError=warpError;
+    }
     character_direct_step_runtime::SetNativeAITransitionGuard(&RetainAuthoritativeSourceGraph);
     character_direct_step_runtime::SetPairedVictimHeldQuery(&PairedVictimHeld);
     // The complete native transaction pipeline is mandatory.
@@ -9809,8 +10168,11 @@ bool ValidImpactEvent(const ImpactEvent& value) noexcept {
     return value.version == 2U && value.nativeGeneration != 0U && value.sessionCookie != 0U &&
         value.worldGeneration != 0U && value.sequence != 0U && value.sourcePeer != 0U &&
         (value.targetA != 0U || value.targetB != 0U) && AICharacterClass(value.targetClass) &&
-        value.targetBirth != 0U && value.damage != 0U && value.damage <= 0xFFFFU &&
-        (value.channel == 1U || value.channel == 2U) && value.reserved == 0U;
+        value.targetBirth != 0U &&
+        (((value.channel == 1U || value.channel == 2U) && value.damage != 0U &&
+            value.damage <= 0xFFFFU && value.reserved == 0U) ||
+         (value.channel == 3U && value.damage == 0U && value.descriptor <= 0xFFFFU &&
+            (value.reserved & 0xFFU) < 0x80U && (value.reserved >> 8U) >= 1U && (value.reserved >> 8U) <= 16U));
 }
 
 bool QueueRemote(const std::span<const std::byte> payload, const std::uint64_t through) noexcept {
@@ -9883,12 +10245,17 @@ void BeginExecutionCarrierScope(const transactions::Scope& scope) noexcept {
     gIncomingUsed.fill(false); gInitialPlacementUsed.fill(false);
     for(auto& pending:gIncomingOutcomes)pending.clear();gIncomingOutcomeCount=0;
     for(auto& actor:gActors)if(actor.character){
+        if(actor.recoveryNativeArmed)
+            static_cast<void>(character_direct_step_runtime::ReleaseAIIntentOwnership(actor.character));
         actor.received={};actor.streamRevision=actor.streamBirth=actor.streamCycleState=actor.streamPairRevision=actor.streamCycleType=0U;
         actor.desired={};actor.pendingRemoteShots.clear();actor.initialPlacementReady=false;actor.lastSpawnDiagnostic=0;
         actor.recoveryPose={};actor.recoveryPoseAt=actor.recoveryLastTick=actor.recoveryLastHardSnap=0;
+        actor.directPoseTimeline.Reset();actor.directPoseBirth=0U;
+        actor.directPoseDivergenceSince=actor.directPoseLastEmergencyCorrection=0U;
         actor.observedTrail.Clear();
         actor.recoveryProgress={};
         actor.recoveryHandoffLifecycleRevision=0;
+        ReleaseNativeFollow(actor);
         actor.recoveryFollowing=actor.recoveryNativeArmed=false;
     }
     route_execution::BeginScope(scope);
@@ -9933,6 +10300,28 @@ bool ApplyExecutionCarrier(const State& state,std::uint64_t through,std::uint64_
         } else if((state.motionFlags&6U)!=0U||(state.executionFlags&ExecutionPaired)!=0U||
             ProxyWithdrawn(state)||health::Terminal(state.health))actor->observedTrail.Clear();
         actor->recoveryPose=state;actor->recoveryPoseAt=arrivalTick;
+        // Motion has a Host monotonic clock and an authenticated local arrival
+        // timestamp. Keep only the current incarnation; old segments must
+        // never interpolate across a death, respawn or world transition.
+        if(actor->directPoseBirth!=state.birth) {
+            actor->directPoseTimeline.Reset();
+            actor->directPoseBirth=state.birth;
+        }
+        if((state.motionFlags&hybrid_motion::Valid)!=0U) {
+            hybrid_motion::Sample sample{};
+            sample.tick=state.motionTick;
+            for(std::size_t axis=0;axis<3U;++axis) {
+                sample.position[axis]=state.position[axis];
+                sample.velocity[axis]=state.motionVelocity[axis];
+            }
+            // 565 carries the Host start heading in motionFlags bits 3/16-27;
+            // the timeline accepts only Valid/NativeAction/Discontinuity and
+            // rejected every pose of a Host start cycle (Client froze ~1-2 s).
+            sample.yaw=state.yaw;sample.flags=state.motionFlags&7U;
+            static_cast<void>(actor->directPoseTimeline.Push(sample,arrivalTick));
+        } else {
+            actor->directPoseTimeline.Reset();
+        }
     }
     if(state.executionRevision!=0U&&state.executionRevision!=actor->arrivalExecRevision){
         actor->arrivalExecRevision=state.executionRevision;actor->arrivalExecTick=GetTickCount64();actor->arrivalExecUtc=UtcMs();
@@ -10046,7 +10435,11 @@ void PumpHostImpacts() noexcept {
             gImpactRejected.fetch_add(1U, std::memory_order_relaxed);
             continue;
         }
-        if (!ApplyNativeImpactDamageSafe(target, impact.damage, source, impact.descriptor)) {
+        const bool applied = impact.channel == 3U
+            ? ApplyNativeImpactStimulusSafe(target, source, impact.descriptor,
+                impact.reserved & 0xFFU, impact.reserved >> 8U)
+            : ApplyNativeImpactDamageSafe(target, impact.damage, source, impact.descriptor);
+        if (!applied) {
             gImpactRejected.fetch_add(1U, std::memory_order_relaxed);
             continue;
         }
@@ -10055,6 +10448,504 @@ void PumpHostImpacts() noexcept {
     }
 }
 
+// ---- Client native follow locomotion (524+) ------------------------------
+// Retail producer 0070A940 sequence (Alien MoveToMostRecentSensedPosition):
+// gait M+194 -> factory 00683BF0 -> initial goal 006777B0 -> +B8|=1 ->
+// replace-submit 00683CE0 -> clear +B8 bit5. useStop=0 and stopping/stop
+// distances -1 keep the Move alive while 006C7550 (phase3, no pending edit)
+// moves its goal every frame; retail replans or edits the terminal in place.
+// A Host stop becomes a final goal: retail brakes and plays its own stop.
+std::atomic<std::uint64_t> gFollowCreated{},gFollowCreateFailures{},gFollowCompleted{},gFollowCancelled{},
+    gFollowEmergencies{},gFollowIdleTurns{},gFollowDivergenceReplans{},gSpectateFallbackCandidates{};
+std::atomic<std::uint64_t> gFollowEdits{},gFollowEditRefusals{},gFollowHiddenCorrections{},gFollowHardCorrections{},
+    gFollowBoostFrames{};
+// ---- Locomotion flight recorder (558) -------------------------------------
+// 10 Hz per AI on both roles, so ONE two-PC test shows where Client locomotion
+// leaves the Host: pose, newest Host pose, goal, request status/phase, native
+// movement mode, gait and the driver's actions. Engine thread records only;
+// the Bootstrap 250 ms loop drains into native.log (event aisync_locomotion).
+constexpr std::uint32_t kFlightCreate=1U,kFlightCreateFail=2U,kFlightEdit=4U,kFlightEditRefused=8U,
+    kFlightRelease=16U,kFlightStuckReplan=32U,kFlightHiddenCorrection=64U,kFlightHardCorrection=128U,
+    kFlightIdleTurn=256U,kFlightBoost=512U,kFlightCompleted=1024U,kFlightFailed=2048U,
+    kFlightRelinquish=4096U,kFlightActionFollow=8192U,kFlightTrailGoal=16384U,kFlightAheadGoal=32768U,kFlightStartGoal=65536U;
+constexpr std::uint8_t kFlightNavPoly=1U,kFlightPendingEdit=2U,kFlightSeen=4U,kFlightLive=8U,
+    kFlightStale=16U,kFlightBoosted=32U,kFlightNoTarget=64U;
+struct LocomotionFlight {
+    std::uint64_t utc{};
+    std::uint32_t entityA{},actions{},edits{},refusals{},creates{},releases{},corrections{};
+    std::uint8_t role{},cycleState{},mode{},hostGait{},gait{},effGait{},status{},phase{},flags{};
+    float lx{},ly{},lz{},lyaw{},tx{},tz{},hx{},hz{},hs{},gx{},gz{},err{},along{},ms{},warp{1.0F};
+};
+std::mutex gFlightGate;
+std::array<LocomotionFlight,4096> gFlight{};
+std::size_t gFlightRead{},gFlightCount{};
+std::uint64_t gFlightDropped{};
+void RecordFlight(const LocomotionFlight& sample) noexcept {
+    const std::lock_guard lock(gFlightGate);
+    if(gFlightCount==gFlight.size()){++gFlightDropped;return;}
+    gFlight[(gFlightRead+gFlightCount++)%gFlight.size()]=sample;
+}
+void ReadMovementInternals(const std::uintptr_t character,LocomotionFlight& sample) noexcept {
+    std::uintptr_t cycle{},movement{};std::uint8_t state{};std::uint32_t mode{},gait{},poly{};
+    if(Read(character+0x36CU,cycle)&&cycle&&Read(cycle+0x1AU,state))sample.cycleState=state;
+    if(Read(character+0x42A8U,movement)&&movement) {
+        if(Read(movement+8U,mode))sample.mode=static_cast<std::uint8_t>((std::min)(mode,255U));
+        if(Read(movement+0x198U,gait))sample.effGait=static_cast<std::uint8_t>((std::min)(gait,255U));
+        // 007C67B0 clamps root motion through M+138 only while M+1C4 holds a
+        // navigation polygon; without it the body is re-placed on M+138.
+        if(Read(movement+0x1C4U,poly)&&poly)sample.flags|=kFlightNavPoly;
+    }
+}
+// The local viewer's facing approximates the first-person camera. Unknown
+// viewer state counts as seen: a correction is never made on a guess.
+bool LocalViewerSees(const float* point) noexcept {
+    const auto player=LocalPlayer();
+    float viewer[3]{},yaw{};
+    if(!player||!Read(player+kPositionOffset,viewer[0])||!Read(player+kPositionOffset+8U,viewer[2])||
+        !Read(player+kYawOffset,yaw)||!std::isfinite(viewer[0])||!std::isfinite(viewer[2])||!std::isfinite(yaw))return true;
+    const float dx=point[0]-viewer[0],dz=point[2]-viewer[2],distance=std::hypot(dx,dz);
+    if(!std::isfinite(distance)||distance<8.0F)return true;
+    if(distance>45.0F)return false;
+    return (dx*std::sin(yaw)+dz*std::cos(yaw))/distance>0.2588F; // inside 75 degrees of facing
+}
+struct FollowRef {std::uintptr_t object,control;};
+bool FollowNativeCreate(std::uintptr_t character,const float* goal,FollowRef& out) noexcept {
+    out={};
+    __try {
+        reinterpret_cast<FollowRef*(__thiscall*)(void*,FollowRef*)>(gBase+0x283BF0U)(
+            reinterpret_cast<void*>(character+0x2CD0U),&out);
+        if(!out.object||!out.control)return false;
+        if(*reinterpret_cast<const std::uintptr_t*>(out.object)!=gBase+0xEB1A70U)return false;
+        reinterpret_cast<void(__thiscall*)(void*,const float*)>(gBase+0x2777B0U)(reinterpret_cast<void*>(out.object),goal);
+        *reinterpret_cast<std::uint8_t*>(out.object+0x18U)=0U; // our own Ref observes it; no retained list entry
+        *reinterpret_cast<std::uint8_t*>(out.object+0xB8U)|=1U; // 004659D0 local route bounds
+        std::uint32_t type{};
+        const auto info=*reinterpret_cast<const std::uintptr_t*>(character+0x64U);
+        if(info)type=*reinterpret_cast<const std::uint32_t*>(info+4U);
+        if(type==3U||type==4U||type==6U||type==9U) {
+            *reinterpret_cast<float*>(out.object+0x9CU)=8.0F;*reinterpret_cast<float*>(out.object+0xA0U)=1.15F;
+        }
+        const auto accepted=reinterpret_cast<std::uint8_t(__thiscall*)(void*)>(gBase+0x283CE0U)(reinterpret_cast<void*>(out.object));
+        *reinterpret_cast<std::uint8_t*>(out.object+0xB8U)&=static_cast<std::uint8_t>(~0x20U);
+        return accepted!=0U;
+    } __except(EXCEPTION_EXECUTE_HANDLER){return false;}
+}
+bool FollowNativeGoal(std::uintptr_t request,const float* goal) noexcept {
+    __try {reinterpret_cast<void(__thiscall*)(void*,const float*)>(gBase+0x2C7550U)(reinterpret_cast<void*>(request),goal);return true;}
+    __except(EXCEPTION_EXECUTE_HANDLER){return false;}
+}
+void FollowNativeRelease(FollowRef ref,bool cancel) noexcept {
+    __try {
+        if(cancel) {
+            const auto status=*reinterpret_cast<const std::uint32_t*>(ref.object+0xCU);
+            if(status<=2U)reinterpret_cast<void(__thiscall*)(void*)>(gBase+0x283DB0U)(reinterpret_cast<void*>(ref.object));
+        }
+        reinterpret_cast<void(__thiscall*)(FollowRef*)>(gBase+0xD770U)(&ref);
+    } __except(EXCEPTION_EXECUTE_HANDLER){}
+}
+bool FollowGait(std::uintptr_t character,std::uint32_t gait) noexcept {
+    __try {
+        const auto movement=*reinterpret_cast<const std::uintptr_t*>(character+0x42A8U);
+        if(!movement||gait>3U)return false;
+        auto& input=*reinterpret_cast<std::uint32_t*>(movement+0x194U);
+        if(input!=gait){input=gait;*reinterpret_cast<std::uint32_t*>(movement+0x190U)=0U;}
+        return true;
+    } __except(EXCEPTION_EXECUTE_HANDLER){return false;}
+}
+// The declaration lives in the file's original unnamed namespace.
+// Reopen it so this definition refers to that same function: otherwise
+// the enclosing ai_sync namespace adds a second overload and C2668 fires.
+namespace {
+void ReleaseNativeFollow(Actor& actor,bool cancel) noexcept {
+    if(!actor.follow.object)return;
+    FollowNativeRelease({actor.follow.object,actor.follow.control},cancel);
+    if(cancel)gFollowCancelled.fetch_add(1U,std::memory_order_relaxed);
+    const auto failures=actor.follow.failures;const auto retry=actor.follow.retryAt;
+    auto keep=actor.follow.keep;keep.actions|=kFlightRelease;++keep.releases;
+    const auto stillSince=actor.follow.stillSince;
+    actor.follow={};actor.follow.failures=failures;actor.follow.retryAt=retry;
+    actor.follow.keep=keep;actor.follow.stillSince=stillSince;
+}
+} // namespace
+void FollowIdleFacing(Actor& actor,const hybrid_motion::Target& target,const float* local,float yaw,ULONGLONG now) noexcept {
+    // Standing still on both peers: keep the Host facing with a bounded turn.
+    auto& f=actor.follow;
+    float delta=target.yaw-yaw;
+    while(delta>3.14159265F)delta-=6.2831853F;
+    while(delta<-3.14159265F)delta+=6.2831853F;
+    if(std::abs(delta)<0.35F){f.idleYawSince=0U;return;}
+    if(!f.idleYawSince){f.idleYawSince=now;return;}
+    if(now-f.idleYawSince<400U)return;
+    const float step=std::clamp(delta,-0.05F,0.05F); // ~3 rad/s at 60 fps
+    if(character_direct_step_runtime::ApplyAIRecoveryTransform(actor.character,local,yaw+step)) {
+        gFollowIdleTurns.fetch_add(1U,std::memory_order_relaxed);
+        f.keep.actions|=kFlightIdleTurn;
+    }
+}
+// ---- Native follow driver (558) -------------------------------------------
+// The engine owns locomotion: route, steering, start/turn/stop cycles, gait
+// animation, root motion and the navmesh clamp (007C67B0 -> 0044B420). The
+// driver only chooses WHERE the local retail Move goes and HOW FAST (gait).
+// 524-556 deposited a new goal every frame: each consumed edit can replan the
+// route (0044D320), so a running Alien replanned up to 60 times a second.
+// Goals now follow the NEWEST Host pose (not the 100 ms delayed one) with a
+// lead, and an edit is only deposited when it moved enough or aged.
+constexpr float kFollowEditDistance2=0.5F*0.5F;      // deposit when the goal moved 0.5 m
+constexpr float kFollowEditMinimum2=0.1F;            // 0044D320 ignores deltaXZ^2 < 0.1
+constexpr ULONGLONG kFollowEditPeriodMs=250U;
+constexpr float kFollowBoostAlong=2.5F,kFollowUnboostAlong=1.2F;
+// Divergence recovery: the body is re-placed on the Host pose only while the
+// local viewer cannot see it; the hard bound is a last resort (lost route,
+// wrong floor) and is counted separately.
+// 559 test: at 2.5 m / 1.2 s the hidden correction fired on the ordinary
+// start-up lag, and the recreated Move then played a full stop + start (2 s
+// standing still while the Host ran on: 13-15 m behind). Root motion pacing
+// now closes ordinary lag; corrections are kept for a genuinely lost route.
+constexpr float kHiddenCorrectionDistance=6.0F,kHardCorrectionDistance=15.0F;
+constexpr ULONGLONG kHiddenCorrectionDwellMs=1500U,kHardCorrectionDwellMs=3000U,kCorrectionCooldownMs=3000U;
+constexpr float kWrongFloorHeight=1.5F;
+// Root motion pacing: along-track lag is closed over ~0.8 s, the factor moves
+// at most 1.5 per second so the stride never visibly changes rate abruptly.
+constexpr float kRootWarpHorizonS=0.8F,kRootWarpSlewPerS=1.5F;
+bool FollowGoalDeposited(std::uintptr_t request,const float* goal) noexcept {
+    std::uint8_t flags{};float deposited[3]{};
+    return Read(request+0xB8U,flags)&&(flags&0x40U)!=0U&&
+        Read(request+0x34U,deposited[0])&&Read(request+0x38U,deposited[1])&&Read(request+0x3CU,deposited[2])&&
+        deposited[0]==goal[0]&&deposited[1]==goal[1]&&deposited[2]==goal[2];
+}
+void DriveNativeFollow(Actor& actor,const hybrid_motion::Target& target,std::uint32_t hostGait,ULONGLONG now) noexcept {
+    auto& f=actor.follow;
+    float local[3]{},yaw{};
+    if(!Read(actor.character+kPositionOffset,local[0])||!Read(actor.character+kPositionOffset+4U,local[1])||
+        !Read(actor.character+kPositionOffset+8U,local[2])||!Read(actor.character+kYawOffset,yaw)){ReleaseNativeFollow(actor);return;}
+    // The delayed target measures error; goals use the freshest Host truth.
+    hybrid_motion::Target latest{};
+    if(!actor.directPoseTimeline.Latest(PreciseTickMs(),latest)||latest.stale||latest.nativeAction||latest.discontinuity)
+        latest=target;
+    const float dx=target.position[0]-local[0],dz=target.position[2]-local[2];
+    const float planar=std::sqrt(dx*dx+dz*dz);
+    const float speed=std::hypot(target.velocity[0],target.velocity[2]);
+    const float latestSpeed=std::hypot(latest.velocity[0],latest.velocity[2]);
+    float along=0.0F; // >0: the Client is behind the newest Host pose
+    if(latestSpeed>0.25F)along=((latest.position[0]-local[0])*latest.velocity[0]+
+        (latest.position[2]-local[2])*latest.velocity[2])/latestSpeed;
+    // Divergence recovery, never in view (see constants above).
+    {
+        auto& k=f.keep;
+        // A body on another floor (under the stairs the Host climbed) is lost
+        // even when its XZ distance is small: the route goal resolves to the
+        // floor it is on. Climbing stairs normally differs by < 0.5 m.
+        const bool wrongFloor=std::abs(target.position[1]-local[1])>kWrongFloorHeight;
+        if(planar>kHiddenCorrectionDistance||wrongFloor){if(!k.farSince)k.farSince=now;}else k.farSince=0U;
+        if(planar>kHardCorrectionDistance||wrongFloor){if(!k.hardSince)k.hardSince=now;}else k.hardSince=0U;
+        const bool cooled=!k.lastCorrection||now-k.lastCorrection>=kCorrectionCooldownMs;
+        const bool hidden=k.farSince&&now-k.farSince>=kHiddenCorrectionDwellMs&&
+            !LocalViewerSees(local)&&!LocalViewerSees(target.position.data());
+        const bool hard=k.hardSince&&now-k.hardSince>=kHardCorrectionDwellMs;
+        if(cooled&&(hidden||hard)) {
+            ReleaseNativeFollow(actor);
+            auto& kept=actor.follow.keep;
+            const float pose[3]{target.position[0],target.position[1],target.position[2]};
+            if(character_direct_step_runtime::ApplyAIRecoveryTransform(actor.character,pose,target.yaw)) {
+                kept.lastCorrection=now;kept.farSince=kept.hardSince=0U;++kept.corrections;
+                kept.actions|=hidden?kFlightHiddenCorrection:kFlightHardCorrection;
+                (hidden?gFollowHiddenCorrections:gFollowHardCorrections).fetch_add(1U,std::memory_order_relaxed);
+            } else kept.lastCorrection=now;
+            return;
+        }
+    }
+    // Distance alone is not a stuck route: the Host may be several metres
+    // ahead while the local Alien is still walking. Only retire a native
+    // follow that has failed to translate 0.15 m over 750 ms despite that
+    // large error. With no live route, allow creation/retry normally.
+    if(planar>3.5F && f.object) {
+        if(!f.divergedSince) {
+            f.divergedSince=now;
+            f.divergedAnchorX=local[0];f.divergedAnchorZ=local[2];
+        } else if(now-f.divergedSince>=750U) {
+            const float moved=std::hypot(local[0]-f.divergedAnchorX,local[2]-f.divergedAnchorZ);
+            if(moved<0.15F) {
+                ReleaseNativeFollow(actor);
+                actor.follow.retryAt=now+250U;actor.follow.keep.actions|=kFlightStuckReplan;
+                gFollowDivergenceReplans.fetch_add(1U,std::memory_order_relaxed);
+                return;
+            }
+            f.divergedSince=now;
+            f.divergedAnchorX=local[0];f.divergedAnchorZ=local[2];
+        }
+    } else f.divergedSince=0U;
+    // Observe the live request: 3 done, 4 failed, 5 removed, 6 released.
+    if(f.object) {
+        std::uint32_t status{};
+        if(!Read(f.object+0xCU,status)||status>2U) {
+            if(status==3U){gFollowCompleted.fetch_add(1U,std::memory_order_relaxed);f.keep.actions|=kFlightCompleted;}
+            else if(status==4U){++f.failures;f.retryAt=now+std::min<ULONGLONG>(2000U,150U*f.failures);f.keep.actions|=kFlightFailed;}
+            ReleaseNativeFollow(actor,false);
+        }
+    }
+    auto& k=f.keep;
+    // 564: the Host's start cycle (0x37) begins up to ~0.8 s before its body
+    // moves, and the Client's own start cycle then needs ~0.9 s more. Waiting
+    // for Host speed left the Client 4-5 m behind at the kill after a stop.
+    // Start the local Move when the Host ENTERS its start cycle.
+    // Bounded: a Host standing in 0x37 for long is not about to leave.
+    if(actor.streamCycleState==0x37U){if(!k.startSeenAt)k.startSeenAt=now;}else k.startSeenAt=0U;
+    // 565: only with the Host's real steering heading (cycle+50 carried in
+    // motionFlags). 564 aimed along the facing: wrong for every turn start
+    // (8 of 23 measured starts were 150-180 degrees). A straight start waits
+    // ~0.87 s on the Host but only ~0.3 s locally, so it is delayed 350 ms;
+    // a turn start (Host waits ~0.62 s) begins at once.
+    float startHeading{};bool startHeadingValid{};
+    if((actor.recoveryPose.motionFlags&kMotionStartHeading)!=0U) {
+        startHeading=static_cast<float>((actor.recoveryPose.motionFlags&kMotionHeadingMask)>>16U)/4095.0F*6.2831853F;
+        startHeadingValid=true;
+    }
+    ULONGLONG startDelay=0U;
+    if(startHeadingValid) {
+        float turn=startHeading-yaw;
+        while(turn>3.14159265F)turn-=6.2831853F;
+        while(turn<-3.14159265F)turn+=6.2831853F;
+        if(std::abs(turn)<1.05F)startDelay=350U;
+    }
+    const bool hostStarting=startHeadingValid&&k.startSeenAt&&now-k.startSeenAt>=startDelay&&now-k.startSeenAt<1500U;
+    const bool hostMoving=speed>0.25F||latestSpeed>0.25F||hostStarting;
+    if(hostMoving)f.stillSince=0U;else if(!f.stillSince)f.stillSince=now;
+    // 562: the Host's own stop cycle (0x3B) is known before its speed drops
+    // to zero. Aim at its newest pose and stop pushing: 561 kept a trail
+    // lookahead during the Host's braking and the Client ran 4 m past it.
+    const bool hostBraking=actor.streamCycleState==0x3BU;
+    const bool hostStopped=(!hostMoving&&now-f.stillSince>=150U)||hostBraking;
+    // 571: a live Move whose body stays in the local stop cycle (0x3B) while
+    // the Host runs ahead never leaves it on its own (570: 2.5 s at session
+    // start, 1 s before a kill, sliding at 0.3 m/s so the 0.15 m stuck test
+    // never fired). A fresh Move starts from 0x37 at once; retire this one.
+    if(f.object&&!hostStopped&&std::max(speed,latestSpeed)>2.0F&&planar>2.0F) {
+        std::uintptr_t ownCycle{};std::uint8_t ownState{};
+        if(Read(actor.character+0x36CU,ownCycle)&&ownCycle&&Read(ownCycle+0x1AU,ownState)&&ownState==0x3BU) {
+            if(!f.brakeStuckSince)f.brakeStuckSince=now;
+            else if(now-f.brakeStuckSince>=400U) {
+                f.brakeStuckSince=0U;
+                ReleaseNativeFollow(actor);
+                actor.follow.retryAt=now+100U;actor.follow.keep.actions|=kFlightStuckReplan;
+                gFollowDivergenceReplans.fetch_add(1U,std::memory_order_relaxed);
+                return;
+            }
+        } else f.brakeStuckSince=0U;
+    } else f.brakeStuckSince=0U;
+    // Gait: the Host's effective gait M+198 alternates every few frames even
+    // while its requested gait is constant (559: 2/3/2/3 at 10 Hz). Writing
+    // each value to M+194 reset M+190 every change. Hold the highest Host gait
+    // for 600 ms while it moves; one step faster while clearly behind.
+    std::uint32_t gait=hostGait<=3U?hostGait:1U;
+    if(gait>=k.gaitHold||!hostMoving||!k.gaitHoldAt||now-k.gaitHoldAt>=600U){k.gaitHold=gait;k.gaitHoldAt=now;}
+    else gait=k.gaitHold;
+    if(hostMoving&&along>kFollowBoostAlong) {
+        k.unboostSince=0U;if(!k.boostSince)k.boostSince=now;
+        if(now-k.boostSince>=150U)k.boosted=true;
+    } else if(!hostMoving||along<kFollowUnboostAlong) {
+        k.boostSince=0U;if(!k.unboostSince)k.unboostSince=now;
+        if(now-k.unboostSince>=300U)k.boosted=false;
+    }
+    if(k.boosted&&gait<3U){++gait;k.actions|=kFlightBoost;gFollowBoostFrames.fetch_add(1U,std::memory_order_relaxed);}
+    float goal[3]{latest.position[0],latest.position[1],latest.position[2]};
+    if(!hostStopped&&latestSpeed<=0.5F&&hostStarting) {
+        // Host still winding up in place: aim along its steering heading.
+        const float fx=std::sin(startHeading),fz=std::cos(startHeading);
+        goal[0]=latest.position[0]+fx*2.5F;goal[2]=latest.position[2]+fz*2.5F;
+        k.actions|=kFlightStartGoal;
+    } else if(!hostStopped&&latestSpeed>0.05F) {
+        // Through-goal ahead of the body so retail never reaches its braking
+        // distance while the Host keeps moving. 561: the goal lies ON the
+        // Host's recorded trail, at most 1 m past its newest pose. 560 put it
+        // up to 4 m straight ahead of the newest pose: at the AISYNC stairs the
+        // Host turned right and climbed while the Client goal stayed straight
+        // on the floor, so the Client turned late and ran under the stairs.
+        // 562: >= 2.5 m. Goals closer than ~1 m complete the Move (status 6)
+        // and 561 recreated it 42 times in one test.
+        const float lookahead=std::clamp(latestSpeed*0.5F,2.5F,4.0F);
+        std::array<float,3> trail{};
+        const std::array<float,3> body{local[0],local[1],local[2]};
+        if(actor.directPoseTimeline.TrailPoint(body,lookahead,1.0F,trail)&&
+            std::isfinite(trail[0])&&std::isfinite(trail[1])&&std::isfinite(trail[2])) {
+            goal[0]=trail[0];goal[1]=trail[1];goal[2]=trail[2];
+            k.actions|=kFlightTrailGoal;
+        } else {
+            const float lead=1.0F;
+            goal[0]+=latest.velocity[0]/latestSpeed*lead;goal[2]+=latest.velocity[2]/latestSpeed*lead;
+        }
+        // 563: a body already PAST the newest Host pose projects onto the
+        // trail's end, so the goal (newest + <= 1 m) could lie behind it. When
+        // the Host restarted after a stop the Client turned around (180 degree
+        // start cycle) and ran the wrong way just before each kill. Keep such
+        // a goal ahead of the body along the Host's heading; pacing slows it.
+        if(latestSpeed>0.5F) {
+            const float hx=latest.velocity[0]/latestSpeed,hz=latest.velocity[2]/latestSpeed;
+            const float pastNewest=(local[0]-latest.position[0])*hx+(local[2]-latest.position[2])*hz;
+            const float goalAhead=(goal[0]-local[0])*hx+(goal[2]-local[2])*hz;
+            if(pastNewest>0.0F&&goalAhead<1.5F) {
+                goal[0]=local[0]+hx*lookahead;goal[2]=local[2]+hz*lookahead;goal[1]=latest.position[1];
+                k.actions|=kFlightAheadGoal;
+            }
+        }
+    }
+    // Last Host heading while it moved: tells "past the Host's stop" apart
+    // from "short of it" once its velocity is zero.
+    if(latestSpeed>0.5F){k.headX=latest.velocity[0]/latestSpeed;k.headZ=latest.velocity[2]/latestSpeed;k.headValid=true;}
+    const float pastStop=k.headValid?(local[0]-latest.position[0])*k.headX+(local[2]-latest.position[2])*k.headZ:0.0F;
+    const float stopLateral=k.headValid?std::abs((local[0]-latest.position[0])*k.headZ-(local[2]-latest.position[2])*k.headX):planar;
+    // A body that overran the Host's stop by < 1.5 m stays put: walking back
+    // means two visible U-turns, and the next Host start goes the same way.
+    const bool overranStop=hostStopped&&pastStop>0.0F&&pastStop<1.5F&&stopLateral<0.75F;
+    if(overranStop){goal[0]=local[0];goal[1]=local[1];goal[2]=local[2];}
+    // 572: a Move created < ~1 m from its goal completes at once (status 6)
+    // while the body has just entered its start cycle; the body then stays
+    // in start/move (0x37/0x38) with no request and runs in place (571: 14 s).
+    // A stopped Host needs > 1 m of error before a Move is worth starting.
+    const bool needsMove=!overranStop&&(hostMoving||planar>(hostStopped?1.0F:0.6F));
+    if(!f.object) {
+        std::uintptr_t ownCycle{};std::uint8_t ownState{};
+        const bool running=Read(actor.character+0x36CU,ownCycle)&&ownCycle&&Read(ownCycle+0x1AU,ownState)&&
+            (ownState==0x37U||ownState==0x38U);
+        if(running){if(!f.strandedSince)f.strandedSince=now;}else f.strandedSince=0U;
+        // Stranded in locomotion without a request: give retail a real Move
+        // to finish (it brakes through its own stop cycle at the goal).
+        const bool stranded=running&&now-f.strandedSince>=400U;
+        if(stranded&&!needsMove) {
+            goal[0]=local[0]+std::sin(yaw)*1.5F;goal[1]=local[1];goal[2]=local[2]+std::cos(yaw)*1.5F;
+            k.actions|=kFlightStuckReplan;
+        }
+        if(!(needsMove||stranded)||now<f.retryAt) {
+            if(!running)FollowIdleFacing(actor,target,local,yaw,now);
+            return;
+        }
+        const character_direct_step_runtime::MovementResourceLease resources(actor.character);
+        if(!resources)return;
+        static_cast<void>(FollowGait(actor.character,gait));
+        FollowRef ref{};
+        // A failed far goal (off-mesh extrapolation) retries on the Host pose.
+        const float* initial=(f.failures&1U)?latest.position.data():goal;
+        if(!FollowNativeCreate(actor.character,initial,ref)) {
+            if(ref.object)FollowNativeRelease(ref,true);
+            ++f.failures;f.retryAt=now+std::min<ULONGLONG>(2000U,150U*f.failures);
+            k.actions|=kFlightCreateFail;
+            gFollowCreateFailures.fetch_add(1U,std::memory_order_relaxed);return;
+        }
+        f.object=ref.object;f.control=ref.control;f.createdAt=now;f.stopping=hostStopped;f.idleYawSince=0U;
+        f.strandedMove=!needsMove;
+        std::copy_n(initial,3U,f.goal);f.goalValid=true;f.lastEditAt=now;
+        k.actions|=kFlightCreate;++k.creates;
+        gFollowCreated.fetch_add(1U,std::memory_order_relaxed);return;
+    }
+    f.failures=0U;
+    static_cast<void>(FollowGait(actor.character,gait));
+    // Root motion pacing toward the newest Host pose (see RootMotionDetour).
+    {
+        float desired=1.0F;
+        if(hostMoving&&!hostStopped&&gRootWarpHookInstalled) {
+            const float reference=(std::max)(latestSpeed,2.0F);
+            desired=1.0F+std::clamp(along/(reference*kRootWarpHorizonS),kRootWarpMin-1.0F,kRootWarpMax-1.0F);
+        } else if(hostStopped&&k.headValid&&gRootWarpHookInstalled) {
+            // Braking: shorten an overrun, lengthen a short stop (563).
+            desired=pastStop>0.0F?kRootWarpMin:1.0F+std::clamp(-pastStop/3.0F,0.0F,kRootWarpMax-1.0F);
+        }
+        const float dt=k.warpAt&&now>k.warpAt?(std::min)(0.1F,static_cast<float>(now-k.warpAt)*0.001F):0.016F;
+        k.warpAt=now;
+        const float step=kRootWarpSlewPerS*dt;
+        k.warp+=std::clamp(desired-k.warp,-step,step);
+        SetRootWarp(actor.character,k.warp,now);
+    }
+    // The stranded recovery Move keeps its own goal until it brakes there.
+    if(f.strandedMove&&!hostMoving)return;
+    const float gdx=goal[0]-f.goal[0],gdz=goal[2]-f.goal[2];
+    const float moved2=gdx*gdx+gdz*gdz;
+    const bool due=!f.goalValid||hostStopped!=f.stopping||moved2>=kFollowEditDistance2||
+        std::abs(goal[1]-f.goal[1])>=0.75F||(now-f.lastEditAt>=kFollowEditPeriodMs&&moved2>=kFollowEditMinimum2);
+    if(!due)return;
+    // 006C7550 accepts only in phase 3 without a pending edit, and is void:
+    // deposition is verified from the request itself.
+    std::uint8_t pending{};
+    if(!Read(f.object+0xB8U,pending)||(pending&0x40U)!=0U)return;
+    if(FollowNativeGoal(f.object,goal)&&FollowGoalDeposited(f.object,goal)) {
+        std::copy_n(goal,3U,f.goal);f.goalValid=true;f.lastEditAt=now;f.stopping=hostStopped;
+        ++k.edits;k.actions|=kFlightEdit;gFollowEdits.fetch_add(1U,std::memory_order_relaxed);
+    } else {
+        ++k.editRefusals;k.actions|=kFlightEditRefused;gFollowEditRefusals.fetch_add(1U,std::memory_order_relaxed);
+    }
+}
+// 10 Hz Client record for every remotely driven AI, whether the follow driver,
+// an action follow, a pair or a passage owns it this frame.
+void RecordClientFlight(Actor& actor,const ULONGLONG now) noexcept {
+    auto& k=actor.follow.keep;
+    if(!actor.character||actor.duplicate||!actor.remoteBirth)return;
+    if(k.lastFlightAt&&now-k.lastFlightAt<100U)return;
+    LocomotionFlight sample{};
+    sample.utc=UtcMs();sample.entityA=actor.entityA;sample.role=2U;
+    float local[3]{},yaw{};
+    if(!Read(actor.character+kPositionOffset,local[0])||!Read(actor.character+kPositionOffset+4U,local[1])||
+        !Read(actor.character+kPositionOffset+8U,local[2])||!Read(actor.character+kYawOffset,yaw))return;
+    sample.lx=local[0];sample.ly=local[1];sample.lz=local[2];sample.lyaw=yaw;
+    if(k.speedAt&&now>k.speedAt&&now-k.speedAt<1000U)
+        k.measuredSpeed=std::hypot(local[0]-k.speedX,local[2]-k.speedZ)*1000.0F/static_cast<float>(now-k.speedAt);
+    k.speedX=local[0];k.speedZ=local[2];k.speedAt=now;sample.ms=k.measuredSpeed;
+    ReadMovementInternals(actor.character,sample);
+    hybrid_motion::Target target{},latest{};
+    const auto precise=PreciseTickMs();
+    if(actor.directPoseTimeline.SampleAt(precise,target)) {
+        sample.tx=target.position[0];sample.tz=target.position[2];
+        sample.err=std::hypot(target.position[0]-local[0],target.position[2]-local[2]);
+        if(target.stale)sample.flags|=kFlightStale;
+    } else sample.flags|=kFlightNoTarget;
+    if(actor.directPoseTimeline.Latest(precise,latest)) {
+        sample.hx=latest.position[0];sample.hz=latest.position[2];
+        sample.hs=std::hypot(latest.velocity[0],latest.velocity[2]);
+        if(sample.hs>0.25F)sample.along=((latest.position[0]-local[0])*latest.velocity[0]+
+            (latest.position[2]-local[2])*latest.velocity[2])/sample.hs;
+    }
+    sample.hostGait=static_cast<std::uint8_t>((std::min)(actor.recoveryPose.moveType,255U));
+    std::uintptr_t movement{};std::uint32_t requested{};
+    if(Read(actor.character+0x42A8U,movement)&&movement&&Read(movement+0x194U,requested))
+        sample.gait=static_cast<std::uint8_t>((std::min)(requested,255U));
+    const auto& f=actor.follow;
+    if(f.object) {
+        std::uint32_t status{},phase{};std::uint8_t pending{};
+        sample.flags|=kFlightLive;
+        if(Read(f.object+0xCU,status))sample.status=static_cast<std::uint8_t>((std::min)(status,255U));
+        if(Read(f.object+0x68U,phase))sample.phase=static_cast<std::uint8_t>((std::min)(phase,255U));
+        if(Read(f.object+0xB8U,pending)&&(pending&0x40U))sample.flags|=kFlightPendingEdit;
+        sample.gx=f.goal[0];sample.gz=f.goal[2];
+    }
+    if(LocalViewerSees(local))sample.flags|=kFlightSeen;
+    if(k.boosted)sample.flags|=kFlightBoosted;
+    sample.warp=RootWarpFor(actor.character);
+    sample.actions=k.actions;k.actions=0U;
+    sample.edits=k.edits;sample.refusals=k.editRefusals;sample.creates=k.creates;
+    sample.releases=k.releases;sample.corrections=k.corrections;
+    k.lastFlightAt=now;
+    RecordFlight(sample);
+}
+namespace {
+// Host side of the same record: the pose the Client follows, plus the native
+// movement state that produced it (cycle, M+8 mode, effective gait).
+void RecordHostFlight(Actor& actor,const float* position,float yaw,float speed) noexcept {
+    if(gRole.load(std::memory_order_acquire)!=Role::Host||!actor.character||actor.duplicate)return;
+    auto& k=actor.follow.keep;
+    const auto now=GetTickCount64();
+    if(k.lastFlightAt&&now-k.lastFlightAt<100U)return;
+    k.lastFlightAt=now;
+    LocomotionFlight sample{};
+    sample.utc=UtcMs();sample.entityA=actor.entityA;sample.role=1U;
+    sample.lx=position[0];sample.ly=position[1];sample.lz=position[2];sample.lyaw=yaw;sample.hs=speed;
+    ReadMovementInternals(actor.character,sample);
+    std::uintptr_t movement{};std::uint32_t requested{};
+    if(Read(actor.character+0x42A8U,movement)&&movement&&Read(movement+0x194U,requested))
+        sample.gait=static_cast<std::uint8_t>((std::min)(requested,255U));
+    if((actor.desired.motionFlags&kMotionStartHeading)!=0U) {
+        sample.gx=static_cast<float>((actor.desired.motionFlags&kMotionHeadingMask)>>16U)/4095.0F*6.2831853F;
+        sample.flags|=128U;
+    }
+    RecordFlight(sample);
+}
+} // namespace
 void PublishLocalIncarnation() noexcept {
     auto& registry=character_incarnations::NativeRegistry();
     character_incarnations::Ticket ticket{};
@@ -10069,6 +10960,81 @@ void PublishLocalIncarnation() noexcept {
         }
     }
     static_cast<void>(registry.PublishLocal(ticket));
+}
+// PlayerLifecycle spectate: living remote participants of this exact world,
+// ascending peer order. The Alien PvP owner's parked human is never watchable.
+static void PumpPlayerSpectate(const std::uint32_t generation, const bool cameraReserved,
+    const std::uint64_t alienOwner) noexcept {
+    std::array<player_lifecycle::SpectateCandidate, player_lifecycle::spectate::kMaxCandidates> candidates{};
+    std::size_t count{};
+    if (Stable() && gCurrent.nativeGeneration == generation) {
+        for (std::uint32_t i = 0U; i < gCurrent.participantCount && count < candidates.size(); ++i) {
+            const auto peer = gCurrent.participants[i].peer;
+            if (peer == 0U || peer == gCurrent.localPeer || peer == alienOwner) continue;
+            const auto character = ParticipantForPeer(peer);
+            if (LivingCharacter(character)) {
+                candidates[count++] = {peer, character};
+            } else if (character != 0U && RegisteredPlayerRepresentation(character)) {
+                // A replicated player may temporarily have its activation
+                // flag cleared while its HP and native lifetime remain valid.
+                std::uint16_t hp{};std::uint32_t health{};
+                if(Read(character+0x33CU,hp)&&hp!=0U&&Read(character+0x32CU,health)&&health<3U) {
+                    candidates[count++] = {peer, character};
+                    gSpectateFallbackCandidates.fetch_add(1U,std::memory_order_relaxed);
+                }
+            }
+        }
+        std::sort(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(count),
+            [](const auto& a, const auto& b) { return a.peer < b.peer; });
+    }
+    player_lifecycle::PumpSpectateOnEngineThread({gBase, LocalPlayer(), generation,
+        candidates.data(), count, cameraReserved});
+}
+// Debug point for "the Alien sees me where I'm not / I see the Alien elsewhere"
+// (AvS 2026-11-25). Once a second while an Alien lease is active, each PC
+// records where IT draws the Alien and every participant, plus (observer) the
+// last owner pose it received. Comparing both PCs' entries at the same
+// timestamp measures the drift of each replica independently.
+struct PvPSyncSample final {
+    std::atomic<std::uint64_t> revision{},at{};
+    std::atomic<bool> host{},localOwner{};
+    std::atomic<float> alien[3]{},correction[3]{},local[3]{};
+    std::atomic<std::uint64_t> correctionAgeMs{},correctionSequence{};
+    std::atomic<std::uint32_t> correctionFlags{},alienCycle{},peers{},participantCount{};
+    std::atomic<std::uint64_t> peer[4]{};
+    std::atomic<float> peerPos[4][3]{};
+} gPvPSync;
+void SamplePvPSync(const bool localOwner,const bool active) noexcept {
+    static std::uint64_t lastAt{};
+    const auto now=GetTickCount64();
+    if(!active || now-lastAt<1000U)return;
+    lastAt=now;
+    const auto alien=gPvPLease.ticket.character;
+    const auto store3=[](std::atomic<float>* out,std::uintptr_t character) noexcept {
+        float p[3]{};
+        if(character && Read(character+0x70U,p[0]) && Read(character+0x74U,p[1]) && Read(character+0x78U,p[2]))
+            for(int i=0;i<3;++i)out[i].store(p[i],std::memory_order_relaxed);
+    };
+    store3(gPvPSync.alien,alien);
+    store3(gPvPSync.local,LocalPlayer());
+    std::uintptr_t cycle{};std::uint8_t state{0xFFU};
+    if(Read(alien+0x36CU,cycle) && cycle)static_cast<void>(Read(cycle+0x1AU,state));
+    gPvPSync.alienCycle=state;
+    alien_pvp::Frame correction{};std::uint64_t age{};
+    if(alien_pvp::LastCorrection(correction,age)) {
+        gPvPSync.correction[0]=correction.x;gPvPSync.correction[1]=correction.y;gPvPSync.correction[2]=correction.z;
+        gPvPSync.correctionAgeMs=age;gPvPSync.correctionSequence=correction.sequence;gPvPSync.correctionFlags=correction.flags;
+    } else gPvPSync.correctionAgeMs=UINT64_MAX;
+    std::uint32_t n{};
+    for(std::uint32_t i=0;i<gCurrent.participantCount && n<4U;++i) {
+        const auto peer=gCurrent.participants[i].peer;
+        if(!peer || peer==gCurrent.localPeer)continue;
+        gPvPSync.peer[n]=peer;store3(gPvPSync.peerPos[n],ParticipantForPeer(peer));++n;
+    }
+    gPvPSync.peers=n;gPvPSync.participantCount=gCurrent.participantCount;
+    gPvPSync.host=gRole.load(std::memory_order_acquire)==Role::Host;
+    gPvPSync.localOwner=localOwner;gPvPSync.at=now;
+    gPvPSync.revision.fetch_add(1U,std::memory_order_release);
 }
 void PumpOnEngineThread() noexcept {
     const profiling::Timer timing(profiling::Section::AiPump);
@@ -10163,11 +11129,30 @@ void PumpOnEngineThread() noexcept {
         gPvPTechnicalEpoch.store(gPairBindingEpoch.load(std::memory_order_acquire),std::memory_order_release);
         gPvPTechnicalPeer.store(gPvPLease.ownerPeer,std::memory_order_release);
     }
-    alien_pvp_local::Pump({gBase,
+    alien_pvp_local::Context pilotContext{gBase,
         localLease?gPvPLease.ticket.character:0U,
         localRequested?LocalPlayer():0U,
         static_cast<std::uint32_t>(pvpPhysicalGeneration),
-        gPvPLease.ownerPeer,gCurrent.localPeer,localLease,localRequested});
+        gPvPLease.ownerPeer,gCurrent.localPeer,localLease,localRequested};
+    if(localLease) {
+        // Survivors on this PC (proxies of remote players; the local player is
+        // the parked technical body of the pilot and is never a survivor).
+        const auto addSurvivor=[&](std::uint64_t peer) noexcept {
+            if(!peer || peer==gPvPLease.ownerPeer || pilotContext.survivorCount>=4U)return;
+            const auto character=ParticipantForPeer(peer);
+            float p[3]{};
+            if(!LivingCharacter(character) || !Read(character+0x70U,p[0]) || !Read(character+0x74U,p[1]) ||
+                !Read(character+0x78U,p[2]) || !std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]))return;
+            for(std::uint32_t i=0;i<pilotContext.survivorCount;++i)
+                if(pilotContext.survivors[i][0]==p[0] && pilotContext.survivors[i][2]==p[2])return;
+            auto& out=pilotContext.survivors[pilotContext.survivorCount++];out[0]=p[0];out[1]=p[1];out[2]=p[2];
+        };
+        for(std::uint32_t i=0;i<gCurrent.participantCount;++i)addSurvivor(gCurrent.participants[i].peer);
+    }
+    alien_pvp_local::Pump(pilotContext);
+    SamplePvPSync(localLease,activeLease);
+    PumpPlayerSpectate(static_cast<std::uint32_t>(pvpPhysicalGeneration),localRequested,
+        (gCurrent.flags & kAlienPvP)!=0U?gPvPLease.ownerPeer:0U);
     const auto pilot=alien_pvp_local::Snapshot();
     alien_pvp::Context pvp{};
     if(activeLease) {
@@ -10379,12 +11364,233 @@ void PumpOnEngineThread() noexcept {
             static_cast<void>(ApplyAuthoritativeParticipantDamage(actor, actor.desired));
             static_cast<void>(ApplyAuthoritativeCombat(actor, actor.desired, now));
         }
-    // Locomotion is exclusively CATHODE-owned. A failed path is observable;
-    // it never authorizes a transform, velocity motor or hidden catch-up snap.
+    // Host pose drives ordinary locomotion. Native actions (paired kills,
+    // passages, scripted reactions and terminal states) still own their cycles.
+    // The native follower supplies gait/footsteps; the POST pass commits the
+    // actual authoritative physics + visual transform after retail root motion.
     lock.unlock();
-    for(auto& actor:gActors)if(actor.character&&actor.recoveryNativeArmed) {
-        static_cast<void>(character_direct_step_runtime::ReleaseAIIntentOwnership(actor.character));
-        actor.recoveryNativeArmed=false;actor.recoveryFollowing=false;
+    for(auto& actor:gActors) {
+        if(!actor.character || actor.duplicate || actor.faulted)continue;
+        RecordClientFlight(actor,GetTickCount64());
+        const auto relinquish=[&]() noexcept {
+            if(actor.follow.object)actor.follow.keep.actions|=kFlightRelinquish;
+            ReleaseNativeFollow(actor);
+            if(actor.recoveryNativeArmed)
+                static_cast<void>(character_direct_step_runtime::ReleaseAIIntentOwnership(actor.character));
+            actor.recoveryNativeArmed=actor.recoveryFollowing=false;
+            actor.directPoseDivergenceSince=0U;
+        };
+        std::uint32_t liveRuntime{},liveEntityA{},liveEntityB{};
+        if(!Read(actor.character+0x50U,liveRuntime)||liveRuntime!=actor.runtimeId||
+            !Read(actor.character+0x54U,liveEntityA)||liveEntityA!=actor.entityA||
+            !Read(actor.character+0x58U,liveEntityB)||liveEntityB!=actor.entityB) {
+            relinquish();continue;
+        }
+        if(!actor.remoteBirth || !actor.initialPlacementReady ||
+            actor.directPoseBirth!=actor.remoteBirth ||
+            gGeneration!=gGenerations->CurrentGeneration() ||
+            PvPCharacterFenced(actor.character) ||
+            ExecutionOwnedCharacter(actor.character) ||
+            PairReservedCharacter(actor.character) || PairSourceBusy(actor.character) ||
+            (actor.desired.executionFlags&ExecutionPaired)!=0U ||
+            (actor.received.executionFlags&ExecutionPaired)!=0U ||
+            ProxyWithdrawn(actor.desired)||ProxyWithdrawn(actor.recoveryPose) ||
+            health::Terminal(actor.desired.health)||health::Terminal(actor.recoveryPose.health)) {
+            relinquish();continue;
+        }
+        hybrid_motion::Target target{};
+        if(!actor.directPoseTimeline.SampleAt(PreciseTickMs(),target) || target.stale ||
+            target.nativeAction || target.discontinuity) {
+            relinquish();continue;
+        }
+        const auto& state=actor.recoveryPose;
+        if(state.birth!=actor.remoteBirth || state.sessionCookie!=gCurrent.sessionCookie ||
+            state.worldGeneration!=gCurrent.worldGeneration ||
+            (state.stateFlags&PoseValid)==0U || state.moveType>3U) {
+            relinquish();continue;
+        }
+        if(kNativeFollowLocomotion) {
+            std::uintptr_t cycle{},table{};std::uint8_t cycleState{};
+            // Only an ordinary (idle/locomotion) cycle may be driven by a Move;
+            // reactions, scripts and interactions keep their own executor.
+            if(!Read(actor.character+0x36CU,cycle)||!cycle||!Read(cycle,table)||table<gBase||
+                !Read(cycle+0x1AU,cycleState)||
+                !HybridLocomotionCycleAllowed(static_cast<std::uint32_t>(table-gBase),cycleState)) {
+                if(!actor.follow.object){relinquish();continue;}
+            }
+            if(actor.recoveryNativeArmed) {
+                static_cast<void>(character_direct_step_runtime::ReleaseAIIntentOwnership(actor.character));
+                actor.recoveryNativeArmed=actor.recoveryFollowing=false;
+            }
+            DriveNativeFollow(actor,target,state.moveType,GetTickCount64());
+            continue;
+        }
+        const float speed=std::hypot(target.velocity[0],target.velocity[2]);
+        std::string error;
+        if(!character_direct_step_runtime::ArmAIHybridReplication(
+            actor.character,target.velocity[0],target.velocity[2],
+            speed>0.02F?1.0F:0.0F,
+            target.position[0],target.position[1],target.position[2],
+            target.yaw,state.moveType,error,actor.recoveryPoseAt+hybrid_motion::kStaleAfterMs)) {
+            relinquish();continue;
+        }
+        actor.recoveryNativeArmed=actor.recoveryFollowing=true;
+    }
+}
+// The retail NPC motor owns ordinary frame-by-frame locomotion and animation.
+// Never teleport the physics body for centimetre-size interpolation errors:
+// forcing Character/registry pose after every retail step fights root motion,
+// resetting stride and producing visible Move/Idle hesitation. Authoritative
+// placement is a last-resort, sustained multi-metre recovery only.
+// Vent entry/exit clips (0x12) and passages (0x4B-0x4D) translate the Host
+// Alien by native root motion and its own passage driver, while the Client
+// replay of the same cycles stays in place (diag 213331: Host crossed 15-30 m
+// of vent; Client stayed at the mouth, played the exit clip there, then the
+// 3.5 m emergency snapped it 15.8/31.7 m right onto the player before a kill).
+// Carry the Client body along the Host pose for these non-paired actions.
+// Paired kills keep native alignment and are never touched here.
+bool FollowHostActionPose(Actor& actor) noexcept {
+    if(!actor.character||actor.duplicate||actor.faulted||!actor.initialPlacementReady||
+        !actor.remoteBirth||actor.directPoseBirth!=actor.remoteBirth||
+        PvPCharacterFenced(actor.character)||PairReservedCharacter(actor.character)||
+        PairSourceBusy(actor.character)||
+        (actor.desired.executionFlags&ExecutionPaired)!=0U||
+        (actor.received.executionFlags&ExecutionPaired)!=0U||
+        health::Terminal(actor.desired.health)||health::Terminal(actor.recoveryPose.health))return false;
+    std::uintptr_t cycle{};std::uint8_t cycleState{};
+    if(!Read(actor.character+0x36CU,cycle)||!cycle||!Read(cycle+0x1AU,cycleState))return false;
+    const bool scripted=cycleState==0x12U;
+    const bool passage=cycleState==0x4BU||cycleState==0x4CU||cycleState==0x4DU;
+    // Any other Host-ordered native action (e.g. state 0x57) plays its own
+    // root motion on each PC; the Host body moved 1.5 m forward while the
+    // Client's went 1.3 m back (diag 074748). Locomotion (1/0x37/0x38/0x3B)
+    // stays with the direct motor; paired states are excluded above.
+    const bool locomotion=cycleState==1U||cycleState==0x37U||cycleState==0x38U||cycleState==0x3BU;
+    const bool action=!scripted&&!passage&&!locomotion&&cycleState!=0x4EU&&cycleState!=0x4FU;
+    if(!scripted&&!passage&&!action)return false;
+    std::uint32_t liveRuntime{},liveEntityA{},liveEntityB{};
+    if(!Read(actor.character+0x50U,liveRuntime)||liveRuntime!=actor.runtimeId||
+        !Read(actor.character+0x54U,liveEntityA)||liveEntityA!=actor.entityA||
+        !Read(actor.character+0x58U,liveEntityB)||liveEntityB!=actor.entityB)return true;
+    const auto& state=actor.recoveryPose;
+    if(state.birth!=actor.remoteBirth||state.sessionCookie!=gCurrent.sessionCookie||
+        state.worldGeneration!=gCurrent.worldGeneration||(state.stateFlags&PoseValid)==0U)return true;
+    hybrid_motion::Target target{};
+    if(!actor.directPoseTimeline.SampleAt(PreciseTickMs(),target)||target.stale)return true;
+    float local[3]{};
+    if(!Read(actor.character+kPositionOffset,local[0])||!Read(actor.character+kPositionOffset+4U,local[1])||
+        !Read(actor.character+kPositionOffset+8U,local[2]))return true;
+    const float dx=target.position[0]-local[0],dy=target.position[1]-local[1],dz=target.position[2]-local[2];
+    const float distance=std::sqrt(dx*dx+dy*dy+dz*dz);
+    // Generic actions keep their native root motion inside 0.25 m.
+    if(!std::isfinite(distance)||distance<(action?0.25F:0.03F))return true;
+    // Never jump the physics body over several metres in a single frame,
+    // even inside a vent. A delayed passage must approach at bounded steps;
+    // the old uncapped jump could materialize the Alien on a living survivor.
+    const float cap=passage?0.35F:(action?0.10F:0.15F);
+    const float scale=std::min(1.0F,cap/distance);
+    const float pose[3]{local[0]+dx*scale,local[1]+dy*scale,local[2]+dz*scale};
+    if(character_direct_step_runtime::ApplyAIRecoveryTransform(actor.character,pose,target.yaw)) {
+        gDirectPoseActionFollowFrames.fetch_add(1U,std::memory_order_relaxed);
+        actor.follow.keep.actions|=kFlightActionFollow;
+    }
+    return true;
+}
+void ReconcileDirectPoseOnEngineThread() noexcept {
+    if(!Installed()||!EngineThread()||!Stable()||!Client() ||
+        gGeneration!=gGenerations->CurrentGeneration())return;
+    constexpr float kEmergencyDistance=3.5F;
+    constexpr ULONGLONG kEmergencyDwellMs=750ULL;
+    constexpr ULONGLONG kEmergencyCooldownMs=3000ULL;
+    const auto now=PreciseTickMs();
+    for(auto& actor:gActors) {
+        if(FollowHostActionPose(actor))continue;
+        if(!actor.character||!actor.recoveryNativeArmed||!actor.recoveryFollowing||
+            !character_direct_step_runtime::Snapshot(actor.character).armed||
+            actor.duplicate||actor.faulted||!actor.initialPlacementReady||
+            actor.directPoseBirth!=actor.remoteBirth||PvPCharacterFenced(actor.character)||
+            ExecutionOwnedCharacter(actor.character)||PairSourceBusy(actor.character)||
+            PairReservedCharacter(actor.character)||
+            (actor.desired.executionFlags&ExecutionPaired)!=0U ||
+            (actor.received.executionFlags&ExecutionPaired)!=0U ||
+            ProxyWithdrawn(actor.desired)||ProxyWithdrawn(actor.recoveryPose)||
+            health::Terminal(actor.desired.health)||health::Terminal(actor.recoveryPose.health)) {
+            actor.directPoseDivergenceSince=0U;actor.directPoseAnchorAt=actor.directPoseAssistAt=0U;continue;
+        }
+        std::uint32_t liveRuntime{},liveEntityA{},liveEntityB{};
+        if(!Read(actor.character+0x50U,liveRuntime)||liveRuntime!=actor.runtimeId||
+            !Read(actor.character+0x54U,liveEntityA)||liveEntityA!=actor.entityA||
+            !Read(actor.character+0x58U,liveEntityB)||liveEntityB!=actor.entityB) {
+            actor.directPoseDivergenceSince=0U;actor.directPoseAnchorAt=actor.directPoseAssistAt=0U;continue;
+        }
+        hybrid_motion::Target target{};
+        if(!actor.directPoseTimeline.SampleAt(PreciseTickMs(),target)||target.stale||
+            target.nativeAction||target.discontinuity) {
+            actor.directPoseDivergenceSince=0U;actor.directPoseAnchorAt=actor.directPoseAssistAt=0U;continue;
+        }
+        const auto& state=actor.recoveryPose;
+        if(state.birth!=actor.remoteBirth||state.sessionCookie!=gCurrent.sessionCookie||
+            state.worldGeneration!=gCurrent.worldGeneration||
+            (state.stateFlags&PoseValid)==0U) {
+            actor.directPoseDivergenceSince=0U;actor.directPoseAnchorAt=actor.directPoseAssistAt=0U;continue;
+        }
+        std::uintptr_t cycle{},table{};
+        std::uint8_t cycleState{};
+        if(!Read(actor.character+0x36CU,cycle)||!cycle||!Read(cycle,table)||
+            table<gBase||!Read(cycle+0x1AU,cycleState)||
+            !HybridLocomotionCycleAllowed(static_cast<std::uint32_t>(table-gBase),cycleState)) {
+            actor.directPoseDivergenceSince=0U;actor.directPoseAnchorAt=actor.directPoseAssistAt=0U;continue;
+        }
+        float local[3]{};
+        if(!Read(actor.character+kPositionOffset,local[0])||
+            !Read(actor.character+kPositionOffset+4U,local[1])||
+            !Read(actor.character+kPositionOffset+8U,local[2])) {
+            actor.directPoseDivergenceSince=0U;actor.directPoseAnchorAt=actor.directPoseAssistAt=0U;continue;
+        }
+        const float dx=target.position[0]-local[0];
+        const float dy=target.position[1]-local[1];
+        const float dz=target.position[2]-local[2];
+        const float distance2=dx*dx+dy*dy+dz*dz;
+        // Kinematic tracking. Retail root motion often does not translate the
+        // Client Alien at all outside steady runs (diag 205545: measured speed
+        // 0 with demand 1-5 m/s). A dead-zone assist (516-520) made a sawtooth:
+        // stall to 0.20 m, burst at Host speed + 1.5 m/s back to 0.15 m, stall
+        // again, which read as stutter (diag 085355). The interpolated Host pose
+        // is already smooth (100 ms delay), so within 0.75 m the body is placed
+        // on it every frame; the native cycle keeps animating from the demand.
+        // Beyond that, approach at most Host speed + 3 m/s (0.30 m/frame).
+        constexpr float kTrackDistance=0.75F, kTrackEpsilon=0.005F, kCatchUpMaximumStep=0.30F;
+        const float frameSeconds=actor.directPoseAssistAt&&now>actor.directPoseAssistAt
+            ? std::min(static_cast<float>(now-actor.directPoseAssistAt)/1000.0F,0.05F) : 0.0F;
+        actor.directPoseAssistAt=now;
+        const float planar=std::sqrt(dx*dx+dz*dz);
+        const float spatial=std::sqrt(distance2);
+        if(std::isfinite(planar)&&std::isfinite(spatial)&&spatial>kTrackEpsilon&&
+            planar<kEmergencyDistance&&frameSeconds>0.0F) {
+            float scale=1.0F;
+            if(planar>kTrackDistance) {
+                const float hostSpeed=std::hypot(target.velocity[0],target.velocity[2]);
+                scale=std::min({1.0F,(hostSpeed+3.0F)*frameSeconds/planar,kCatchUpMaximumStep/planar});
+            }
+            const float pose[3]{local[0]+dx*scale,local[1]+dy*std::min(1.0F,scale*2.0F),local[2]+dz*scale};
+            if(character_direct_step_runtime::ApplyAIRecoveryTransform(actor.character,pose,target.yaw))
+                gDirectPoseAssistFrames.fetch_add(1U,std::memory_order_relaxed);
+        }
+        if(!std::isfinite(distance2)||distance2<kEmergencyDistance*kEmergencyDistance) {
+            actor.directPoseDivergenceSince=0U;continue;
+        }
+        if(!actor.directPoseDivergenceSince) {
+            actor.directPoseDivergenceSince=now;continue;
+        }
+        if(now-actor.directPoseDivergenceSince<kEmergencyDwellMs ||
+            (actor.directPoseLastEmergencyCorrection &&
+             now-actor.directPoseLastEmergencyCorrection<kEmergencyCooldownMs))continue;
+        const float pose[3]{target.position[0],target.position[1],target.position[2]};
+        if(character_direct_step_runtime::ApplyAIRecoveryTransform(actor.character,pose,target.yaw)) {
+            actor.directPoseLastEmergencyCorrection=now;
+            actor.directPoseDivergenceSince=0U;actor.directPoseAnchorAt=0U;
+            gDirectPoseEmergencyCorrections.fetch_add(1U,std::memory_order_relaxed);
+        }
     }
 }
 void ObservePlayerRepresentationSpawn(const std::uint32_t spawnKey) noexcept {
@@ -10792,30 +11998,62 @@ bool PvPShowReplica(std::uintptr_t character) noexcept {
     __try {reinterpret_cast<void(__thiscall*)(void*,bool)>(gBase+0x0038B100U)(reinterpret_cast<void*>(character),false);return true;}
     __except(EXCEPTION_EXECUTE_HANDLER){return false;}
 }
+// Debug point for "Alien in vent state but still visible to the survivor"
+// (AvS 2026-11-24): why an observer refused to mirror the owner's stage.
+struct PvPReplicaTelemetry final {
+    std::atomic<std::uint64_t> backstageWanted{},rejectedState{},rejectedResources{},backstageWriteFailed{},applied{};
+    std::atomic<unsigned> lastRejectedState{};
+    // Every observer pose (AvS 2026-11-25: replica 17 m off with fresh poses).
+    std::atomic<std::uint64_t> poseApplied{},posePairBusy{},poseReserved{},poseCycle{},poseLease{},poseOther{};
+    std::atomic<unsigned> poseLastCycle{};
+} gPvPReplicaTelemetry;
 bool ReplicatePvPPose(const alien_pvp::Context& context,const alien_pvp::Frame& pose) noexcept {
+    auto& t=gPvPReplicaTelemetry;
     if(context.localOwner || !context.owned || !PvPLeaseScopeCurrent() || !PvPLeaseLiveIdentity() ||
-        context.character!=gPvPLease.ticket.character || PairSourceBusy(context.character) ||
-        PairReservedCharacter(context.character) || (pose.flags&alien_pvp::OwnerMeasured)==0U)return false;
+        context.character!=gPvPLease.ticket.character || (pose.flags&alien_pvp::OwnerMeasured)==0U) {
+        if(!context.localOwner)t.poseOther.fetch_add(1U,std::memory_order_relaxed);
+        return false;
+    }
+    if(PairSourceBusy(context.character)){t.posePairBusy.fetch_add(1U,std::memory_order_relaxed);return false;}
+    if(PairReservedCharacter(context.character)){t.poseReserved.fetch_add(1U,std::memory_order_relaxed);return false;}
+    const bool backstage=(pose.flags&alien_pvp::Backstage)!=0U;
     std::uintptr_t cycle{};std::uint8_t state{},a{},b{};
     if(!Read(context.character+0x36CU,cycle)||!cycle||!Read(cycle+0x1AU,state)||
         !Read(context.character+0x2DAU,a)||!Read(context.character+0x2DBU,b)||
-        (state!=1U&&state!=55U&&state!=56U&&state!=57U&&state!=59U&&state!=75U&&state!=77U))return false;
-    const bool backstage=(pose.flags&alien_pvp::Backstage)!=0U;
+        (state!=1U&&state!=55U&&state!=56U&&state!=57U&&state!=59U&&state!=75U&&state!=77U)) {
+        t.poseCycle.fetch_add(1U,std::memory_order_relaxed);t.poseLastCycle.store(state,std::memory_order_relaxed);
+        if(backstage && !(a||b)) {
+            gPvPReplicaTelemetry.rejectedState.fetch_add(1U,std::memory_order_relaxed);
+            gPvPReplicaTelemetry.lastRejectedState.store(state,std::memory_order_relaxed);
+        }
+        return false;
+    }
+    if(backstage && !(a||b))gPvPReplicaTelemetry.backstageWanted.fetch_add(1U,std::memory_order_relaxed);
     const character_direct_step_runtime::MovementResourceLease resources(context.character);
-    if(!resources)return false;
+    if(!resources) {
+        t.poseLease.fetch_add(1U,std::memory_order_relaxed);
+        if(backstage && !(a||b))gPvPReplicaTelemetry.rejectedResources.fetch_add(1U,std::memory_order_relaxed);
+        return false;
+    }
     if(!backstage) {
         std::uintptr_t withdrawal{};std::uint32_t withdrawState{};
         if(ResolveAlienWithdrawContext(context.character,withdrawal,withdrawState) && withdrawState &&
             !ApplyAlienWithdrawEntry(withdrawal,0U))return false;
     }
-    if((a||b)!=backstage && !SetCharacterBackstage(context.character,backstage))return false;
+    if((a||b)!=backstage && !SetCharacterBackstage(context.character,backstage)) {
+        gPvPReplicaTelemetry.backstageWriteFailed.fetch_add(1U,std::memory_order_relaxed);
+        return false;
+    }
+    if(backstage && !(a||b))gPvPReplicaTelemetry.applied.fetch_add(1U,std::memory_order_relaxed);
     if(!backstage) {
         std::uint8_t invisible{};
         if(!Read(context.character+0x2D9U,invisible))return false;
         if(invisible && !PvPShowReplica(context.character))return false;
     }
     const float position[]{pose.x,pose.y,pose.z};
-    return character_direct_step_runtime::ApplyAIRecoveryTransform(context.character,position,pose.yaw);
+    const bool applied=character_direct_step_runtime::ApplyAIRecoveryTransform(context.character,position,pose.yaw);
+    (applied?t.poseApplied:t.poseOther).fetch_add(1U,std::memory_order_relaxed);
+    return applied;
 }
 #include "AISyncPvPActions.inl"
 
@@ -11074,16 +12312,28 @@ bool SnapshotAlienVents(std::uint32_t page,std::string& json,int goTo,std::uint6
     if(goTo>=0 && (incarnation!=gPvPLease.ticket.serial || !alien_pvp_local::GoToVent(static_cast<std::uint32_t>(goTo))))return false;
     const auto ui=alien_pvp_local::VentSnapshot();
     const auto authority=alien_pvp::VentAuthority();
+    // AvS 2026-11-25 round 4: a pending attack was reported as a pending vent
+    // and the HUD showed the last vent text ("Exiting ventilation... E / Q").
+    // Round 6: also while the control runtime still has a non-vent action in
+    // flight (Client pilot: Host retrying the kill after the local record closed).
+    const bool attackPending=(pvp_actions::active.used && !pvp_actions::active.cancelled &&
+        pvp_actions::active.receipt.action==alien_pvp::Action::Attack) || alien_pvp::NonVentActionBusy();
+    const bool attackStarted=attackPending && (pvp_actions::active.entered || pvp_actions::active.presented ||
+        pvp_actions::active.receipt.phase==alien_pvp::ActionPhase::Started);
     json="AVSVENTS:{\"scope\":\""+std::to_string(gPvPLease.sessionCookie)+":"+
         std::to_string(gPvPLease.ownerPeer)+":"+std::to_string(gPvPLease.nativeGeneration)+":"+
         std::to_string(gPvPLease.worldGeneration)+":"+std::to_string(gPvPLease.ticket.serial)+"\",\"page\":"+
         std::to_string(page)+",\"count\":"+std::to_string(table.count)+",\"nearby\":"+std::to_string(ui.nearby)+
         ",\"selected\":"+std::to_string(ui.selected)+",\"open\":"+(ui.open?"true":"false")+
-        ",\"backstage\":"+(ui.backstage?"true":"false")+",\"freeCamera\":"+(ui.freeCamera?"true":"false")+",\"x\":"+std::to_string(body[0])+
+        ",\"backstage\":"+(ui.backstage?"true":"false")+",\"freeCamera\":"+(ui.freeCamera?"true":"false")+
+        ",\"pickerSlot\":"+std::to_string(ui.pickerSlot)+",\"pickerCount\":"+std::to_string(ui.pickerCount)+",\"x\":"+std::to_string(body[0])+
         ",\"y\":"+std::to_string(body[1])+",\"z\":"+std::to_string(body[2])+
         ",\"action\":"+std::to_string(static_cast<unsigned>(authority.action))+
         ",\"phase\":"+std::to_string(static_cast<unsigned>(authority.phase))+
-        ",\"pending\":"+(alien_pvp::VentPending()?"true":"false")+
+        ",\"pending\":"+(alien_pvp::VentRequestPending() && !attackPending?"true":"false")+
+        ",\"attackReady\":"+(ui.attackReady && !attackPending?"true":"false")+
+        ",\"attackPending\":"+(attackPending?"true":"false")+
+        ",\"attackStarted\":"+(attackStarted?"true":"false")+
         ",\"controlReady\":"+(alien_pvp::ControlActive()?"true":"false")+",\"vents\":[";
     bool comma{};
     for(auto i=page*64U;i<std::min(table.count,(page+1U)*64U);++i) {
@@ -11305,20 +12555,200 @@ Counters DiagnosticsSnapshot() noexcept {
     value.stable = gGenerations != nullptr && gGenerations->IsStableGeneration(value.nativeGeneration);
     return value;
 }
+void DrainLocomotionFlight(Diagnostics& diagnostics) noexcept {
+    const auto number=[](float value){
+        if(!std::isfinite(value))return std::string("null");
+        char text[32]{};std::snprintf(text,sizeof(text),"%.3f",static_cast<double>(value));return std::string(text);
+    };
+    for(std::size_t i=0;i<gFlight.size();++i) {
+        LocomotionFlight s{};
+        {const std::lock_guard lock(gFlightGate);if(!gFlightCount)break;
+            s=gFlight[gFlightRead];gFlightRead=(gFlightRead+1)%gFlight.size();--gFlightCount;}
+        try {
+            diagnostics.Log("info","aisync_locomotion","",
+                {{"role",Diagnostics::Unsigned(s.role),true},{"utcMs",Diagnostics::Unsigned(s.utc),true},
+                 {"entityA",Diagnostics::Unsigned(s.entityA),true},
+                 {"x",number(s.lx),true},{"y",number(s.ly),true},{"z",number(s.lz),true},{"yaw",number(s.lyaw),true},
+                 {"tx",number(s.tx),true},{"tz",number(s.tz),true},{"hx",number(s.hx),true},{"hz",number(s.hz),true},
+                 {"hostSpeed",number(s.hs),true},{"speed",number(s.ms),true},{"err",number(s.err),true},{"along",number(s.along),true},
+                 {"gx",number(s.gx),true},{"gz",number(s.gz),true},{"warp",number(s.warp),true},
+                 {"cycle",Diagnostics::Unsigned(s.cycleState),true},{"mode",Diagnostics::Unsigned(s.mode),true},
+                 {"hostGait",Diagnostics::Unsigned(s.hostGait),true},{"gait",Diagnostics::Unsigned(s.gait),true},
+                 {"effGait",Diagnostics::Unsigned(s.effGait),true},{"status",Diagnostics::Unsigned(s.status),true},
+                 {"phase",Diagnostics::Unsigned(s.phase),true},{"flags",Diagnostics::Unsigned(s.flags),true},
+                 {"actions",Diagnostics::Unsigned(s.actions),true},{"edits",Diagnostics::Unsigned(s.edits),true},
+                 {"refusals",Diagnostics::Unsigned(s.refusals),true},{"creates",Diagnostics::Unsigned(s.creates),true},
+                 {"releases",Diagnostics::Unsigned(s.releases),true},{"corrections",Diagnostics::Unsigned(s.corrections),true}});
+        } catch(...) {return;}
+    }
+}
 void LogDiagnostics(Diagnostics& diagnostics) {
     pvp_actions::LogVent(diagnostics);
+    {
+        static bool legendLogged{};
+        if(!legendLogged) {
+            legendLogged=true;
+            diagnostics.Log("info","aisync_locomotion_legend",
+                "aisync_locomotion: 10 Hz per AI. role1 Host (x,y,z = Host pose, hostSpeed = its speed), role2 Client (x,y,z = local body; tx,tz = Host pose rendered 100 ms late; hx,hz/hostSpeed = newest Host pose; err = |target-body| XZ; along = lag behind newest Host pose along its velocity; gx,gz = goal on the live follow Move; speed = measured body speed). cycle = locomotion cycle state (1 idle, 55 start, 56 move, 59 stop), mode = MovementAction+8, gait = requested M+194, effGait = M+198, hostGait = Host effective gait, status/phase = follow request +C/+68. flags: 1 navmesh polygon, 2 goal edit pending, 4 seen by local viewer, 8 follow Move live, 16 stale Host pose, 32 gait boosted, 64 no Host pose, 128 (Host) gx = start-cycle steering heading sent to Clients. warp = root motion pacing factor applied to the Client body (1 = retail speed). actions (since previous record): 1 create, 2 create failed, 4 goal edit, 8 edit refused, 16 release, 32 stuck replan, 64 hidden correction, 128 hard correction, 256 idle turn, 512 boosted gait, 1024 Move completed, 2048 Move failed, 4096 relinquished (action/pair/passage/stale), 8192 action pose follow, 16384 goal taken on the Host trail, 32768 goal kept ahead of a body past the newest Host pose, 65536 goal along the Host facing while it enters its start cycle. edits..corrections are cumulative per AI.",
+                {});
+        }
+    }
     pvp_actions::LogAttack(diagnostics);
+    pvp_actions::LogMiss(diagnostics);
+    {
+        static std::uint64_t lastRevision{};
+        const auto revision=gPvPSync.revision.load(std::memory_order_acquire);
+        if(revision && revision!=lastRevision) {
+            lastRevision=revision;
+            // 2026-11-25 build wrote bare "x,y,z" as raw JSON (invalid lines).
+            const auto f=[](const std::atomic<float>* p) {
+                return "["+std::to_string(p[0].load())+","+std::to_string(p[1].load())+","+std::to_string(p[2].load())+"]";
+            };
+            std::string peers="[";
+            for(std::uint32_t i=0;i<gPvPSync.peers.load() && i<4U;++i) {
+                if(peers.size()>1U)peers+=",";
+                peers+="{\"peer\":\""+std::to_string(gPvPSync.peer[i].load())+"\",\"pos\":"+f(gPvPSync.peerPos[i])+"}";
+            }
+            peers+="]";
+            const auto age=gPvPSync.correctionAgeMs.load();
+            const auto& r=gPvPReplicaTelemetry;
+            diagnostics.Log("info","alien_pvp_sync_probe",
+                "Where THIS PC draws the Alien and each other participant [x,y,z], once a second. Compare with the other PC's entry at the same time: the difference is that replica's drift. correction = last owner pose received (observers only). replica* = observer pose applications since start: applied, refused because the Alien is pair-busy / reserved by a pending pair replay / not in a mirrorable cycle (lastRefusedCycle) / movement lease busy / other.",
+                {{"host",Diagnostics::Boolean(gPvPSync.host.load()),true},
+                 {"localOwner",Diagnostics::Boolean(gPvPSync.localOwner.load()),true},
+                 {"alien",f(gPvPSync.alien),true},
+                 {"alienCycle",Diagnostics::Unsigned(gPvPSync.alienCycle.load()),true},
+                 {"localPlayer",f(gPvPSync.local),true},
+                 {"correction",age==UINT64_MAX?std::string("null"):f(gPvPSync.correction),true},
+                 {"correctionAgeMs",age==UINT64_MAX?std::string("-1"):std::to_string(age),true},
+                 {"correctionFlags",Diagnostics::Unsigned(gPvPSync.correctionFlags.load()),true},
+                 {"participantCount",Diagnostics::Unsigned(gPvPSync.participantCount.load()),true},
+                 {"participants",peers,true},
+                 {"replicaApplied",Diagnostics::Unsigned(r.poseApplied.load()),true},
+                 {"replicaPairBusy",Diagnostics::Unsigned(r.posePairBusy.load()),true},
+                 {"replicaReserved",Diagnostics::Unsigned(r.poseReserved.load()),true},
+                 {"replicaCycle",Diagnostics::Unsigned(r.poseCycle.load()),true},
+                 {"lastRefusedCycle",Diagnostics::Unsigned(r.poseLastCycle.load()),true},
+                 {"replicaLease",Diagnostics::Unsigned(r.poseLease.load()),true},
+                 {"replicaOther",Diagnostics::Unsigned(r.poseOther.load()),true}});
+        }
+    }
+    {
+        static std::uint64_t lastBlocked{},lastStalls{},lastLost{};
+        const auto m=alien_pvp::MovementSnapshot();
+        const auto blocked=m.blockedAction+m.blockedVent+m.blockedStale+m.blockedStage;
+        const auto& s=pvp_actions::donorStallTelemetry;
+        const auto stalls=s.stalls.load(),lost=s.requestsLost.load();
+        if(blocked!=lastBlocked || stalls!=lastStalls || lost!=lastLost) {
+            lastBlocked=blocked;lastStalls=stalls;lastLost=lost;
+            diagnostics.Log("info","alien_pvp_movement_blocks",
+                "Frames in which the Alien pilot held a movement key but the Alien was not driven, by cause (session totals). action = attack/vent receipt busy or deferred, vent = vent authority pending, stale = input/authority not fresh, stage = not in an ordinary locomotion cycle. stalls = driven >= 0.5 s with < 15 cm travel (lastStallCycle/X/Z where), restarts = wedged move request replaced, requestsLost = native move request ended under an Update, submits/updates = move requests sent.",
+                {{"heldFrames",Diagnostics::Unsigned(m.heldFrames),true},
+                 {"drivenFrames",Diagnostics::Unsigned(m.drivenFrames),true},
+                 {"blockedAction",Diagnostics::Unsigned(m.blockedAction),true},
+                 {"blockedVent",Diagnostics::Unsigned(m.blockedVent),true},
+                 {"blockedStale",Diagnostics::Unsigned(m.blockedStale),true},
+                 {"blockedStage",Diagnostics::Unsigned(m.blockedStage),true},
+                 {"driveRefused",Diagnostics::Unsigned(m.driveRefused),true},
+                 {"chaseDriven",Diagnostics::Unsigned(m.chaseDriven),true},
+                 {"stalls",Diagnostics::Unsigned(stalls),true},
+                 {"restarts",Diagnostics::Unsigned(s.restarts.load()),true},
+                 {"requestsLost",Diagnostics::Unsigned(lost),true},
+                 {"submits",Diagnostics::Unsigned(s.submits.load()),true},
+                 {"updates",Diagnostics::Unsigned(s.updates.load()),true},
+                 {"lastStallCycle",Diagnostics::Unsigned(s.lastCycle.load()),true},
+                 {"lastStallX",std::to_string(s.lastX.load()),true},
+                 {"lastStallZ",std::to_string(s.lastZ.load()),true}});
+        }
+    }
+    {
+        static std::uint64_t lastGunSkips{};
+        if(const auto skips=ui_heap_guard::GunLayerFaultsSkipped();skips!=lastGunSkips) {
+            lastGunSkips=skips;
+            diagnostics.Log("warning","gun_layer_guard_skip",
+                "Retail gun-layer update hit a missing held item (the new-match crash) and skipped that frame; total this session.",
+                {{"skips",Diagnostics::Unsigned(skips),true}});
+        }
+        static std::uint32_t lastAims{};
+        const auto aim=alien_pvp_local::VentCameraSnapshot();
+        if(aim.aims!=lastAims) {
+            lastAims=aim.aims;
+            diagnostics.Log("info","alien_pvp_vent_camera",
+                "Vent-exit picker camera aimed at a new exit (debug point for the grey view into the duct). mode 1 physics rays found the open side of the room, 2 no physics world sampled (faced the nearest survivor), 3 neither (kept the mouse view), 4 elevated (ceiling) exit, probed 0.8-1.6 m above the room floor found below it, 5 no verified eye position (stayed on the probe point). Round 5: an eye must be reachable from its probe point, stand over a floor and see the exit. openM = free distance seen on the chosen side (-1 unknown); outM = metres the eye sits out from the exit (flat); liftM = eye height over the exit point (negative below a ceiling exit); floorDropM = room floor below the exit (0 = floor-level exit); ventHiddenFrames = frames a vent in reach was hidden behind geometry so E was not offered (session total); worlds = physics worlds probed.",
+                {{"vent",std::to_string(aim.vent),true},
+                 {"mode",Diagnostics::Unsigned(aim.mode),true},
+                 {"openM",std::to_string(aim.open),true},
+                 {"outM",std::to_string(aim.out),true},
+                 {"liftM",std::to_string(aim.lift),true},
+                 {"floorDropM",std::to_string(aim.floorDrop),true},
+                 {"ventHiddenFrames",Diagnostics::Unsigned(aim.ventHidden),true},
+                 {"worlds",Diagnostics::Unsigned(aim.worlds),true},
+                 {"aims",Diagnostics::Unsigned(aim.aims),true}});
+        }
+        // Round 7: "no vent prompt in front of a vent". Every 2 s while the
+        // reach counters move: was a vent in reach at all, and did the
+        // line-of-sight ray hide it (hit far from the vent) or accept it.
+        static std::uint64_t lastReach{},lastHidden{},lastFace{};static ULONGLONG lastReachLog{};
+        const auto nowTick=GetTickCount64();
+        if((aim.inReachFrames!=lastReach || aim.ventHidden!=lastHidden || aim.ventFaceHits!=lastFace) &&
+            nowTick-lastReachLog>=2000U) {
+            lastReach=aim.inReachFrames;lastHidden=aim.ventHidden;lastFace=aim.ventFaceHits;lastReachLog=nowTick;
+            diagnostics.Log("info","alien_pvp_vent_reach",
+                "Alien pilot vent prompt check (session totals). inReachFrames = frames a vent was within reach (2.75 m flat, -1.5..+4.5 m height); hiddenFrames = frames the chest->vent ray hit geometry more than 1 m from the vent (E not offered), hiddenGapM = that last distance; faceFrames = frames the ray hit within 1 m of the vent (its own grille; E still offered), faceGapM = that last distance; tableCount = native vent table size (0 = unreadable); worlds = physics worlds ray-tested.",
+                {{"inReachFrames",Diagnostics::Unsigned(aim.inReachFrames),true},
+                 {"hiddenFrames",Diagnostics::Unsigned(aim.ventHidden),true},
+                 {"hiddenGapM",std::to_string(aim.hiddenGap),true},
+                 {"faceFrames",Diagnostics::Unsigned(aim.ventFaceHits),true},
+                 {"faceGapM",std::to_string(aim.faceGap),true},
+                 {"tableCount",Diagnostics::Unsigned(aim.tableCount),true},
+                 {"worlds",Diagnostics::Unsigned(aim.reachWorlds),true},
+                 {"selfHits",Diagnostics::Unsigned(aim.selfHits),true},
+                 {"blockedOffered",Diagnostics::Unsigned(aim.blockedOffered),true},
+                 {"hitFromStartM",std::to_string(aim.hitFromStart),true}});
+        }
+    }
+    {
+        static std::uint64_t lastWanted{},lastRejected{};
+        const auto wanted=gPvPReplicaTelemetry.backstageWanted.load(),rejected=gPvPReplicaTelemetry.rejectedState.load();
+        if(wanted!=lastWanted || rejected!=lastRejected) {
+            lastWanted=wanted;lastRejected=rejected;
+            diagnostics.Log("info","alien_pvp_replica_stage",
+                "Observer mirroring of the Alien owner's vent (backstage) stage. rejectedState = replica cycle not mirrorable (lastRejectedCycle), rejectedResources = movement lease busy, backstageWriteFailed = native write refused, applied = hidden successfully.",
+                {{"backstageWanted",Diagnostics::Unsigned(wanted),true},
+                 {"applied",Diagnostics::Unsigned(gPvPReplicaTelemetry.applied.load()),true},
+                 {"rejectedState",Diagnostics::Unsigned(rejected),true},
+                 {"lastRejectedCycle",Diagnostics::Unsigned(gPvPReplicaTelemetry.lastRejectedState.load()),true},
+                 {"rejectedResources",Diagnostics::Unsigned(gPvPReplicaTelemetry.rejectedResources.load()),true},
+                 {"backstageWriteFailed",Diagnostics::Unsigned(gPvPReplicaTelemetry.backstageWriteFailed.load()),true}});
+        }
+    }
+    {
+        // Debug point for "Alien cannot use the pause menu" (AvS 2026-11-24).
+        static std::uint64_t lastEdges{},lastBypassed{};
+        const auto menu=alien_pvp_input::MenuSnapshot();
+        if(menu.menuOpenEdges!=lastEdges || (menu.menuState && menu.bypassedCalls!=lastBypassed)) {
+            lastEdges=menu.menuOpenEdges;lastBypassed=menu.bypassedCalls;
+            diagnostics.Log("info","alien_pvp_menu_input",
+                "Alien pilot input firewall vs retail pause menu; menuState 0 none, 1 menu reason 0x12000, 2 Pause_Game 0x401 + pause_menu owner, 3 partial 0x401 + owner. bypassedCalls are input reads handed to the menu.",
+                {{"firewallRequested",Diagnostics::Boolean(menu.firewallRequested),true},
+                 {"menuState",Diagnostics::Unsigned(menu.menuState),true},
+                 {"menuOpenEdges",Diagnostics::Unsigned(menu.menuOpenEdges),true},
+                 {"bypassedCalls",Diagnostics::Unsigned(menu.bypassedCalls),true}});
+        }
+    }
     {
         static std::uint64_t lastGateCount{};
         const auto count=gPairGateCount.load(std::memory_order_relaxed);
         if(count!=lastGateCount) {
             lastGateCount=count;
-            diagnostics.Log("info","aisync_pair_gate","Client pair replay: first gate holding a pending Host pair. 1 placement 2 noCommand 3 noAuthority 4 noTransition 5 notSource 6 birth 7 cookie/world 8 scope 9 otherPair 10 target 11 source 12 victim 13 serial 14 reserved 15 dependency 16 boundary 17 outcome 100 entered 2xx submit result.",
+            diagnostics.Log("info","aisync_pair_gate","Client pair replay: first gate holding a pending Host pair. 1 placement 2 noCommand 3 noAuthority 4 noTransition 5 notSource 6 birth 7 cookie/world 8 scope 9 otherPair 10 target 11 source 12 victim 13 serial 14 reserved 15 dependency 16 boundary 17 outcome 100 entered 2xx submit result (205 = Waiting; refusalSite 501 carrier capture, 502 actors held by another lease, 503 binding, 504 definition, 505 definition not live, 506/507 prepared definition). waitingAbandoned = unentered pairs dropped after 2.5 s Waiting, superseded = unentered pairs dropped because the Host started another interaction.",
                 {{"gate",Diagnostics::Unsigned(gPairGateLast.load()),true},
                  {"characterClass",Diagnostics::Unsigned(gPairGateClass.load()),true},
                  {"pairRevision",Diagnostics::Unsigned(gPairGateRevision.load()),true},
                  {"refusalSite",Diagnostics::Unsigned(gPairGateRefusalSite.load()),true},
-                 {"count",Diagnostics::Unsigned(count),true}});
+                 {"count",Diagnostics::Unsigned(count),true},
+                 {"waitingAbandoned",Diagnostics::Unsigned(gPairsWaitingAbandoned.load()),true},
+                 {"superseded",Diagnostics::Unsigned(gPairsSuperseded.load()),true}});
         }
     }
     static bool movementFailureLogged{};
@@ -11624,6 +13054,32 @@ void LogDiagnostics(Diagnostics& diagnostics) {
          {"hostLastRefusedCycleCall", Diagnostics::Unsigned(gLastRefusedCycleCall.load()), true},
          {"hostCycleCallsPublished", Diagnostics::Unsigned(gCycleCallsPublished.load()), true},
          {"clientCycleCallsReplayed", Diagnostics::Unsigned(gCycleCallsReplayed.load()), true},
+         {"directLocomotionConstructorsConsumed", Diagnostics::Unsigned(gDirectLocomotionConstructorsConsumed.load()), true},
+         {"directPoseAssistFrames", Diagnostics::Unsigned(gDirectPoseAssistFrames.load()), true},
+         {"directPoseActionFollowFrames", Diagnostics::Unsigned(gDirectPoseActionFollowFrames.load()), true},
+         {"nativeFollowCreated", Diagnostics::Unsigned(gFollowCreated.load()), true},
+         {"nativeFollowCreateFailures", Diagnostics::Unsigned(gFollowCreateFailures.load()), true},
+         {"nativeFollowCompleted", Diagnostics::Unsigned(gFollowCompleted.load()), true},
+         {"nativeFollowCancelled", Diagnostics::Unsigned(gFollowCancelled.load()), true},
+         {"nativeFollowEmergencies", Diagnostics::Unsigned(gFollowEmergencies.load()), true},
+         {"nativeFollowDivergenceReplans", Diagnostics::Unsigned(gFollowDivergenceReplans.load()), true},
+         {"nativeFollowIdleTurns", Diagnostics::Unsigned(gFollowIdleTurns.load()), true},
+         {"spectateFallbackCandidates", Diagnostics::Unsigned(gSpectateFallbackCandidates.load()), true},
+         {"nativeFollowGoalEdits", Diagnostics::Unsigned(gFollowEdits.load()), true},
+         {"nativeFollowGoalEditRefusals", Diagnostics::Unsigned(gFollowEditRefusals.load()), true},
+         {"nativeFollowHiddenCorrections", Diagnostics::Unsigned(gFollowHiddenCorrections.load()), true},
+         {"nativeFollowHardCorrections", Diagnostics::Unsigned(gFollowHardCorrections.load()), true},
+         {"nativeFollowBoostFrames", Diagnostics::Unsigned(gFollowBoostFrames.load()), true},
+         {"rootWarpHookInstalled", Diagnostics::Boolean(gRootWarpHookInstalled), true},
+         {"rootWarpFrames", Diagnostics::Unsigned(gRootWarpFrames.load()), true},
+         {"rootWarpFaster", Diagnostics::Unsigned(gRootWarpFaster.load()), true},
+         {"rootWarpSlower", Diagnostics::Unsigned(gRootWarpSlower.load()), true},
+         {"rootWarpSlotsFull", Diagnostics::Unsigned(gRootWarpSlotsFull.load()), true},
+         {"locomotionFlightDropped", Diagnostics::Unsigned(gFlightDropped), true},
+         {"directPoseEmergencyCorrections", Diagnostics::Unsigned(gDirectPoseEmergencyCorrections.load()), true},
+         {"pairSourceAligned", Diagnostics::Unsigned(gPairSourceAligned.load()), true},
+         {"pairSourceAlignSkipped", Diagnostics::Unsigned(gPairSourceAlignSkipped.load()), true},
+         {"pairSourceAlignErrorM", std::to_string(gPairSourceAlignError.load()), true},
          {"clientCycleCallsReplayFailed", Diagnostics::Unsigned(gCycleCallsReplayFailed.load()), true},
          {"endedSourceExitsDeferred", Diagnostics::Unsigned(gEndedSourceExitsDeferred.load()), true},
          {"localVictimEndRetained", Diagnostics::Unsigned(gLocalVictimEndRetained.load()), true},
@@ -12013,6 +13469,9 @@ void LogDiagnostics(Diagnostics& diagnostics) {
          {"impactRejected", Diagnostics::Unsigned(ai.impactRejected), true},
          {"impactShooterRemaps", Diagnostics::Unsigned(ai.impactShooterRemaps), true},
          {"impactShooterUnresolved", Diagnostics::Unsigned(ai.impactShooterUnresolved), true},
+         {"impactStimulusForwarded", Diagnostics::Unsigned(gImpactStimulusForwarded.load()), true},
+         {"impactStimulusApplied", Diagnostics::Unsigned(gImpactStimulusApplied.load()), true},
+         {"impactDamagelessDropped", Diagnostics::Unsigned(gImpactDamagelessDropped.load()), true},
          {"withdrawSamples", Diagnostics::Unsigned(ai.withdrawSamples), true},
          {"withdrawTransitions", Diagnostics::Unsigned(ai.withdrawTransitions), true},
          {"withdrawApplied", Diagnostics::Unsigned(ai.withdrawApplied), true},
