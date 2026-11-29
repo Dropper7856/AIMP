@@ -240,6 +240,34 @@ function resolveLinuxProtonRuntime() {
   return { protonBin, compatDataPath, steamClientPath, gameInstallPath };
 }
 
+function seedLinuxLauncherSettings(compatDataPath, gameInstallPath) {
+  if (!compatDataPath || !gameInstallPath) return;
+  try {
+    const aimpDir = path.join(
+      compatDataPath,
+      'pfx',
+      'drive_c',
+      'users',
+      'steamuser',
+      'AppData',
+      'Local',
+      'AIMP',
+    );
+    const settingsPath = path.join(aimpDir, 'launcher-settings.json');
+    if (fs.existsSync(settingsPath)) return;
+    fs.mkdirSync(aimpDir, { recursive: true });
+    const winGamePath = `Z:${gameInstallPath.replaceAll('/', '\\')}`;
+    fs.writeFileSync(
+      settingsPath,
+      `${JSON.stringify({ GameDirectory: winGamePath }, null, 2)}\n`,
+      'utf8',
+    );
+    logElectron(`Pre-seeded Linux game directory in ${settingsPath}: ${winGamePath}`);
+  } catch (error) {
+    logElectron(`Skipped pre-seeding Linux game directory: ${error.message}`);
+  }
+}
+
 function startApi(frontendOrigin) {
   const directory = apiDirectory();
   const executable = path.join(directory, API_EXECUTABLE);
@@ -284,6 +312,7 @@ function startApi(frontendOrigin) {
     });
     if (proton.gameInstallPath) {
       spawnEnv.STEAM_COMPAT_INSTALL_PATH = proton.gameInstallPath;
+      seedLinuxLauncherSettings(proton.compatDataPath, proton.gameInstallPath);
     }
     const clientState = detectLinuxSteamClient();
     logElectron(
